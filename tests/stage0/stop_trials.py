@@ -2,8 +2,11 @@
 
 The driver supplies two native UI operations on the selected profile:
 - "native-stop" presses Stop on Helium's own debugger warning.
-- "reload" navigates the revoked tab titled "heliumctl <code>", then selects the
-  foreground marker tab again. Its request must reach the fixture.
+- "reload" navigates the revoked tab titled "heliumctl <code>" once, waits for it
+  to load, then selects the foreground marker tab again.
+
+The worker does not report attachments. After Stop these trials show refused
+commands and no dispatch, but cannot rule out a silent debugger reattachment.
 """
 
 import secrets
@@ -20,6 +23,13 @@ def approve(env, client):
     """Like trials.request, but keep the code that identifies the popup's Stop."""
     proof = secrets.token_hex(32)
     grant = client.call("start", proof)
+    require(
+        grant["exit"] == 3
+        and not grant["dispatched"]
+        and grant["alias"] == client.alias
+        and grant["origin"] == env.site.origin,
+        "scope mismatch",
+    )
     trials.ui(env, client, "Allow", grant["code"])
     require(
         client.call("wait", proof, requestId=grant["id"])["exit"] == 0,
@@ -36,8 +46,16 @@ def lease(env, client, proof, page="start"):
     return proof, run, tab, seen["ref"]
 
 
-def dispatches(events):
-    return [(e["type"], e["tabId"]) for e in events if e["event"] == "dispatch"]
+def eventually(check, reason):
+    for _ in range(50):
+        if check():
+            return
+        time.sleep(0.1)
+    raise RuntimeError(reason)
+
+
+def observed(client):
+    return [(e["tabId"], e.get("type") or e["reason"]) for e in client.events]
 
 
 def blocked(env, client, proof, ref, reason):
@@ -53,8 +71,8 @@ def survives(client, proof, run, tab, ref):
     text = client.call("snapshot", proof)["text"]
     require(run in text and "Receipt" in text, "wrong receipt")
     require(
-        dispatches(client.events) == [("mousePressed", tab), ("mouseReleased", tab)],
-        "wrong dispatch count or target",
+        observed(client) == [(tab, "mousePressed"), (tab, "mouseReleased")],
+        f"wrong events: {observed(client)}",
     )
     client.call("close", proof)
 
@@ -74,41 +92,38 @@ def active_stop(env, client):
     other.events.clear()
 
     clicks = [client.send("click", active, ref=ref) for _ in range(CLICKS)]
+    client.call("baseline")  # The worker has now queued every click.
     client.result(clicks[0])  # Input works before Stop.
     trials.ui(env, client, "native-stop")
     client.result(clicks[-1], error="profile_stopped")
     # The queue is ordered, so every earlier response has arrived.
     errors = [client.responses.pop(c).get("error") for c in clicks[1:-1]]
-    done = next((n for n, error in enumerate(errors) if error), len(errors))
-    require(
-        all(error == "profile_stopped" for error in errors[done + 1 :]),
-        "queued input survived Stop",
-    )
-    # Only the click in progress may have an uncertain effect, and it must say so.
-    partial = len(dispatches(client.events)) - 2 * (done + 1)
-    require(
-        partial == 0
-        or (partial in (1, 2) and errors[done : done + 1] == ["outcome_unknown"]),
-        "misreported input at Stop",
-    )
 
+    require(env.site.snapshot()[run, "controls"] == 1, "unexpected navigation")
     trials.ui(env, client, "reload", run)
-    for _ in range(50):
-        if env.site.snapshot()[run, "controls"] == 2:
-            break
-        time.sleep(0.1)
+    eventually(
+        lambda: env.site.snapshot()[run, "controls"] == 2,
+        "unconfirmed manual navigation",
+    )
     for proof in (active, idle):
         blocked(env, client, proof, ref, "profile_stopped")
-    require(client.call("baseline")["tabs"] == tabs, "unexpected tab change")
-
-    stops = [n for n, e in enumerate(client.events) if e["event"] == "detach"]
-    require(
-        [(client.events[n]["tabId"], client.events[n]["reason"]) for n in stops]
-        == [(tab, "canceled_by_user")],
-        "unconfirmed native Stop",
-    )
-    require(not dispatches(client.events[stops[0] :]), "dispatch after Stop")
     survives(other, *control)
+
+    # This reply ends the observation window, so check the target's events after it.
+    require(client.call("baseline")["tabs"] == tabs, "unexpected tab change")
+    seen = observed(client)
+    pairs = [(tab, "mousePressed"), (tab, "mouseReleased")] * CLICKS
+    sent = len(seen) - 1
+    require(
+        seen == pairs[:sent] + [(tab, "canceled_by_user")],
+        f"unconfirmed native Stop or wrong dispatch: {seen}",
+    )
+    # Only a click already sent may have an uncertain effect, and it must say so.
+    done = errors.count(None)
+    partial = sent - 2 * (done + 1)
+    expected = [None] * done + ["outcome_unknown"] * (partial > 0)
+    expected += ["profile_stopped"] * (len(errors) - len(expected))
+    require(0 <= partial <= 2 and errors == expected, f"wrong results: {errors}")
     require(
         env.site.snapshot() - counts
         == {
@@ -116,7 +131,7 @@ def active_stop(env, client):
             (control[1], "start"): 1,
             (control[1], "receipt"): 1,
         },
-        "wrong effects or unconfirmed manual navigation",
+        "wrong effects",
     )
     print(client.alias, "native Stop trial passed")
 
@@ -135,10 +150,15 @@ def session_stop(env, client):
 
     for proof, code in ((idle, idle_code), (leased, leased_code)):
         trials.ui(env, client, "Stop", code)
+        # The popup tells the worker after the press returns.
+        eventually(
+            lambda: client.call("status", proof)["state"] == "session_stopped",
+            "unconfirmed session Stop",
+        )
         blocked(env, client, proof, ref, "session_stopped")
     require(client.call("baseline")["tabs"] == tabs, "unexpected tab change")
-    survives(client, *kept)
     survives(other, *control)
+    survives(client, *kept)
     require(
         env.site.snapshot() - counts
         == {
