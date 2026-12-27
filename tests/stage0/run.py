@@ -93,6 +93,7 @@ class Environment:
         self.launch_attempted = False
         self.data = self.root / "User Data"
         self.ext = self.root / "extension"
+        self.frame_extension = None
         self.lock = self.data / "SingletonLock"
         self.pid = None
         self.clients = {}
@@ -176,6 +177,19 @@ class Environment:
                 )
             )
 
+    def extension_flag(self):
+        flag = f"--load-extension={self.ext}"
+        if self.frame_extension is not None:
+            frame = self.root / "framed"
+            require(
+                self.frame_extension == frame
+                and not frame.is_symlink()
+                and frame.is_dir(),
+                "unexpected frame extension",
+            )
+            flag += f",{frame}"
+        return flag
+
     def verify(self):
         self.verify_root()
         require(
@@ -187,7 +201,7 @@ class Environment:
         cmd = sp.check_output(["ps", "-p", str(self.pid), "-o", "command="], text=True)
         require(
             cmd.startswith(f"{EXE} --user-data-dir={self.data} --no-first-run ")
-            and f"--load-extension={self.ext} " in cmd,
+            and self.extension_flag() + " " in cmd,
             "unverified Helium instance",
         )
 
@@ -204,7 +218,7 @@ class Environment:
                     f"--user-data-dir={self.data}",
                     "--no-first-run",
                     "--no-default-browser-check",
-                    f"--load-extension={self.ext}",
+                    self.extension_flag(),
                     f"--profile-directory={profile}",
                     "--window-size=1100,740",
                     self.guards[alias],

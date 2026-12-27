@@ -1,4 +1,5 @@
 import os
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -7,6 +8,27 @@ from run import Environment
 
 
 class CleanupTests(unittest.TestCase):
+    def test_frame_extension_must_be_scoped_to_private_root(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = Environment.__new__(Environment)
+            env.root = Path(directory)
+            env.ext = env.root / "extension"
+            env.frame_extension = None
+            self.assertEqual(env.extension_flag(), f"--load-extension={env.ext}")
+            env.frame_extension = env.root.parent
+            with self.assertRaisesRegex(RuntimeError, "unexpected frame"):
+                env.extension_flag()
+            env.frame_extension = env.root / "framed"
+            env.frame_extension.symlink_to(env.root.parent)
+            with self.assertRaisesRegex(RuntimeError, "unexpected frame"):
+                env.extension_flag()
+            env.frame_extension.unlink()
+            env.frame_extension.mkdir()
+            self.assertEqual(
+                env.extension_flag(),
+                f"--load-extension={env.ext},{env.frame_extension}",
+            )
+
     @patch("run.os.kill")
     @patch("run.shutil.rmtree")
     def test_uncertain_inventory_preserves_instance_and_files(self, remove, kill):
