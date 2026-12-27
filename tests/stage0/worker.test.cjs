@@ -226,15 +226,16 @@ test("reject cleanup when an unrelated tab or copied guard URL is present", asyn
     assert.equal((await call("inventory")).safe, false);
   }
 });
-test("tab activation, move or detach stops a click in validation and a queued one", async () => {
-  for (const event of ["activated", "moved", "detached"])
+test("tab changes stop a click in validation and a queued one", async () => {
+  for (const event of ["activated", "moved", "detached", "removed", "replaced"])
     for (const phase of ["window", "tab", "hit"]) {
       const { chrome, call, listeners } = await attachedFixture();
       let armed = false;
       const disturb = (at) => {
         if (!armed || at !== phase) return;
         armed = false;
-        listeners[event](9, {});
+        if (event === "replaced") listeners.replaced(11, 9);
+        else listeners[event](9, {});
       };
       const sent = clickable(chrome, () => disturb("hit"));
       for (const [api, at] of [
@@ -255,6 +256,27 @@ test("tab activation, move or detach stops a click in validation and a queued on
         assert.match(String(reason), /stale_ref/, event + " " + phase);
       assert.equal(sent.length, 0);
     }
+});
+test("a lost input acknowledgment invalidates queued clicks and the old reference", async () => {
+  for (const lost of ["mousePressed", "mouseReleased"]) {
+    const { chrome, call } = await attachedFixture();
+    const sent = clickable(chrome);
+    const send = chrome.debugger.sendCommand;
+    chrome.debugger.sendCommand = async (target, method, params) => {
+      const result = await send(target, method, params);
+      if (params.type === lost) throw new Error("lost acknowledgment");
+      return result;
+    };
+    const { ref } = await call("snapshot");
+    const click = () => call("click", 1, { ref });
+    const [first, queued] = await Promise.allSettled([click(), click()]);
+    assert.match(String(first.reason), /outcome_unknown/);
+    assert.match(String(queued.reason), /stale_ref/);
+    await assert.rejects(click(), /stale_ref/);
+    const expected = [[9, "mousePressed"]];
+    if (lost === "mouseReleased") expected.push([9, "mouseReleased"]);
+    assert.deepEqual(sent, expected);
+  }
 });
 test("a closing tab holds other clients until its removal and absence are confirmed", async () => {
   const { chrome, call, listeners } = await attachedFixture(2);

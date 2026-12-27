@@ -52,14 +52,14 @@ chrome.tabs.onActivated.addListener(() => {
 chrome.tabs.onMoved.addListener(disturbed);
 chrome.tabs.onDetached.addListener(disturbed);
 chrome.tabs.onAttached.addListener(changed);
-chrome.tabs.onReplaced.addListener(changed);
+chrome.tabs.onReplaced.addListener((_, oldId) => invalidateTab(oldId));
 chrome.windows.onCreated.addListener(changed);
 chrome.windows.onRemoved.addListener(changed);
 chrome.windows.onFocusChanged.addListener(() => {
   focusChanges++;
 });
 chrome.tabs.onRemoved.addListener((id) => {
-  changed();
+  invalidateTab(id);
   if (created.has(id)) removed.add(id);
 });
 const leases = new Map<number, Session>();
@@ -95,6 +95,11 @@ function invalidate(s: Session) {
   s.generation++;
   delete s.ref;
   delete s.node;
+}
+function invalidateTab(id: number) {
+  changed();
+  const s = owner(id);
+  if (s) invalidate(s);
 }
 function revoke(s: Session, reason: string) {
   if (!["active", "pending"].includes(s.state)) return;
@@ -203,9 +208,7 @@ chrome.tabs.onCreated.addListener((tab) => {
 });
 chrome.tabs.onUpdated.addListener((id, info) => {
   if (info.status !== "loading" && !info.url) return;
-  changed();
-  const s = owner(id);
-  if (s) invalidate(s);
+  invalidateTab(id);
 });
 chrome.runtime.onMessage.addListener((m, sender, respond) => {
   if (
@@ -435,7 +438,10 @@ async function action(s: Session, m: Request0) {
       ms: performance.now() - started,
     };
   } catch (e) {
-    if (sent) fail("outcome_unknown");
+    if (sent) {
+      invalidate(s);
+      fail("outcome_unknown");
+    }
     throw e;
   }
 }
