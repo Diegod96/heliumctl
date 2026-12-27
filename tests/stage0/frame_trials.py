@@ -77,8 +77,15 @@ def detaches(client):
     return [e for e in client.events if e["event"] == "detach"]
 
 
+def unchanged(client, earlier):
+    late = client.events[len(earlier) :]
+    require(not late, f"unexpected {client.alias} events: {json.dumps(late)}")
+
+
 def frame_trial(env, client):
+    """Run once per profile and browser. Return every event the profile sent."""
     counts = env.site.snapshot()
+    others = [(c, list(c.events)) for c in env.clients.values() if c is not client]
     kept = lease(env, client, trials.request(env, client))
     framed = lease(env, client, trials.request(env, client), "script")
     proof, run, tab, ref = framed
@@ -87,28 +94,31 @@ def frame_trial(env, client):
         {tab, kept[2]} <= {t["id"] for t in before[client.alias]["tabs"]},
         "missing leased tab",
     )
-    for c in env.clients.values():
-        c.events.clear()
     # This reads through the debugger, so the second lease is attached right now.
     require(kept[1] in client.call("snapshot", kept[0])["text"], "wrong second page")
 
+    def polled(check):
+        client.call("status", proof)  # Its reply follows any earlier event.
+        return check()
+
+    reply = None
     try:
         reply = client.receive_reply(client.send("click", proof, ref=ref))
+        stopped = detaches(client)
+        eventually(
+            lambda: polled(lambda: env.site.snapshot()[run, "effect-0"]),
+            "restricted frame never ran",
+        )
+        eventually(
+            lambda: polled(lambda: detaches(client)),
+            "no detach, so no reason split was verified",
+        )
         # Chromium can reject the pending command before it sends the detach event.
         require(
             reply.get("error") == "outcome_unknown"
-            or (reply.get("result", {}).get("exit") == 0 and not detaches(client)),
-            f"unexpected click outcome: {reply}",
+            or (reply.get("result", {}).get("exit") == 0 and not stopped),
+            "unexpected click outcome",
         )
-        eventually(
-            lambda: env.site.snapshot()[run, "effect-0"], "restricted frame never ran"
-        )
-
-        def detached():
-            client.call("status", proof)  # Its reply follows any earlier event.
-            return detaches(client)
-
-        eventually(detached, "no detach, so no reason split was verified")
         time.sleep(1)  # Catch a second, conflicting detach.
         for held in (framed, kept):
             state = client.call("status", held[0])["state"]
@@ -117,23 +127,23 @@ def frame_trial(env, client):
         require(trials.baseline(env) == before, "unexpected tab or focus change")
     finally:
         # Record what the browser sent, including on failure and before any verdict.
-        print(client.alias, "observed", json.dumps(client.events), flush=True)
+        print(client.alias, "click", reply, "events", json.dumps(client.events))
 
     seen = observed(client)
+    opened = [(e, t, None) for t in (kept[2], tab) for e in ("tab_created", "attach")]
     require(
-        seen == click_events(tab) + [("detach", tab, "target_closed")],
+        seen == opened + click_events(tab) + [("detach", tab, "target_closed")],
         f"ambiguous detach or wrong events: {seen}",
     )
-    require(
-        not any(c.events for c in env.clients.values() if c is not client),
-        "other profile affected",
-    )
+    for other, earlier in others:
+        unchanged(other, earlier)
     require(
         env.site.snapshot() - counts
         == {(kept[1], "start"): 1, (run, "script"): 1, (run, "effect-0"): 1},
         "wrong effects",
     )
     print(client.alias, "restricted frame trial passed: target_closed on a live tab")
+    return list(client.events)
 
 
 def main():
@@ -152,10 +162,12 @@ def main():
                 add_frame(env)
                 env.registration.write_text(json.dumps(env.manifest))
                 env.launch()
-                for client in env.clients.values():
-                    frame_trial(env, client)
+                seen = [(c, frame_trial(env, c)) for c in env.clients.values()]
             finally:
                 env.cleanup()
+        # Cleanup's inventory check also reads any event that arrived late.
+        for client, earlier in seen:
+            unchanged(client, earlier)
         print(f"round {n + 1} of {count} passed in both profiles", flush=True)
 
 

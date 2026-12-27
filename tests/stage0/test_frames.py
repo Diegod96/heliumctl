@@ -106,19 +106,27 @@ class Browser:
     def __init__(self, site, reason="target_closed", **faults):
         self.site, self.reason, self.faults = site, reason, faults
         self.events, self.tabs, self.leases = [], [9], {}
-        self.state = "active"
+        self.states, self.late = {}, []
 
-    def emit(self, event, tab, **detail):
+    def emit(self, event, tab, reason=None, **detail):
+        if reason:
+            detail["reason"] = reason
         self.events.append(dict(detail, event=event, tabId=tab))
 
     def call(self, op, proof="", error=None, **args):
+        while self.late and op in ("baseline", "status"):
+            self.emit("detach", *self.late.pop(0))
         if op == "baseline":
-            return {"tabs": [{"id": t} for t in self.tabs], "delay": 0}
+            hidden = self.faults.get("hidden")
+            return {"tabs": [{"id": t} for t in self.tabs if t != hidden], "delay": 0}
+        state = self.states.get(proof, "active")
         if op == "status":
-            return {"state": self.state}
-        if self.state != "active":
-            if error != self.state:
-                raise RuntimeError(f"expected {error}, got {self.state}")
+            return {"state": state}
+        if state != "active" and (op, proof) == self.faults.get("accepts"):
+            state = None
+        if error or state != "active":
+            if error != state:
+                raise RuntimeError(f"expected {error}, got {state}")
             return {"error": error}
         if op == "open":
             tab = len(self.tabs)
@@ -142,14 +150,18 @@ class Browser:
         self.emit("dispatch", tab, type="mouseReleased")
         self.site.counts[run, "effect-0"] += self.faults.get("frames", 1)
         if self.reason:
-            self.emit("detach", tab, reason=self.reason)
-            self.state = self.faults.get("state", "profile_stopped")
+            if self.faults.get("slow"):
+                self.late.append((tab, self.reason))
+            else:
+                self.emit("detach", tab, self.reason)
+            self.states = dict.fromkeys(self.leases, "profile_stopped")
+            self.states.pop(self.faults.get("survivor"), None)
         if "second" in self.faults:
-            self.emit("detach", 1, reason=self.faults["second"])
+            self.emit("detach", 1, self.faults["second"])
         if self.faults.get("closed"):
             self.tabs.remove(tab)
         if self.faults.get("other"):
-            self.other.emit("detach", 5, reason=self.reason)
+            self.other.late.append((5, self.reason))
         return "ticket"
 
     def receive_reply(self, _):
@@ -159,14 +171,14 @@ class Browser:
 
 
 class TrialTests(unittest.TestCase):
-    def observe(self, *args, **faults):
+    def observe(self, *args, then=None, **faults):
         site = SimpleNamespace(counts=Counter())
         site.new = lambda alias: f"{alias}{len(site.counts)}"
         site.snapshot = lambda: copy.copy(site.counts)
         client, other = Browser(site, *args, **faults), Browser(site)
-        client.other = other
+        client.other, other.alias = other, "B"
         env = SimpleNamespace(site=site, clients={"A": client, "B": other})
-        proofs = iter(["kept", "framed"])
+        proofs = iter(["kept", "framed"] * 2)
         with (
             patch("trials.request", lambda *_: next(proofs)),
             patch("time.sleep"),
@@ -174,10 +186,14 @@ class TrialTests(unittest.TestCase):
         ):
             try:
                 frame_trials.frame_trial(env, client)
+                if then:
+                    client.late.append((2, then))
+                    frame_trials.frame_trial(env, other)
             finally:
                 self.printed = [" ".join(map(str, c.args)) for c in output.mock_calls]
 
     def test_live_tab_detach_with_a_second_lease_passes(self):
+        self.observe(slow=True)
         self.observe()
         self.assertIn('"reason": "target_closed"', self.printed[0])
         self.assertIn("passed", self.printed[1])
@@ -188,6 +204,15 @@ class TrialTests(unittest.TestCase):
                 self.observe(reason)
             self.assertEqual(len(self.printed), 1)
             self.assertIn(f'"reason": "{reason}"', self.printed[0])
+
+    def test_late_conflicting_reason_fails_the_next_trial(self):
+        with self.assertRaisesRegex(RuntimeError, "A events.*canceled_by_user"):
+            self.observe(then="canceled_by_user")
+
+    def test_reason_is_reported_when_the_frame_never_runs(self):
+        with self.assertRaisesRegex(RuntimeError, "frame never ran"):
+            self.observe(frames=0, slow=True)
+        self.assertIn('"reason": "target_closed"', self.printed[0])
 
     def test_no_detach_is_not_a_split(self):
         with self.assertRaisesRegex(RuntimeError, "no detach"):
@@ -202,9 +227,14 @@ class TrialTests(unittest.TestCase):
             ({"second": "target_closed"}, "ambiguous"),
             ({"second": "canceled_by_user"}, "ambiguous"),
             ({"closed": True}, "tab or focus change"),
-            ({"state": "active"}, "left a session active"),
+            ({"hidden": 1}, "missing leased tab"),
+            ({"hidden": 2}, "missing leased tab"),
+            ({"survivor": "kept"}, "left a session active"),
+            ({"survivor": "framed"}, "left a session active"),
+            ({"accepts": ("click", "kept")}, "got None"),
+            ({"accepts": ("open", "framed")}, "got None"),
             ({"false_success": True}, "unexpected click outcome"),
-            ({"other": True}, "other profile"),
+            ({"other": True}, "unexpected B events"),
         ]:
             with self.subTest(faults), self.assertRaisesRegex(RuntimeError, error):
                 self.observe(**faults)
@@ -214,7 +244,9 @@ class TrialTests(unittest.TestCase):
 @patch("builtins.print", Mock())
 @patch("os.umask", Mock())
 class RunTests(unittest.TestCase):
-    def rounds(self, *args, **trial):
+    def rounds(self, *args, late=(), **trial):
+        a, b = (Mock(alias=alias, events=[]) for alias in "AB")
+        trial = trial or {"side_effect": lambda _, client: list(client.events)}
         with (
             patch("sys.argv", ["frame_trials.py", *args]),
             patch.object(frame_trials.sp, "run"),
@@ -223,24 +255,33 @@ class RunTests(unittest.TestCase):
             patch.object(frame_trials, "frame_trial", **trial) as ran,
         ):
             env.return_value.manifest = {}
-            env.return_value.clients = {"A": "a", "B": "b"}
+            env.return_value.clients = {"A": a, "B": b}
+            env.return_value.cleanup.side_effect = lambda: b.events.extend(late)
             try:
                 frame_trials.main()
             finally:
-                calls = [c.args[1] for c in ran.mock_calls]
+                calls = [c.args[1].alias for c in ran.mock_calls]
                 self.ran = env.call_count, "".join(calls)
+                self.launched = env.return_value.launch.call_count
                 self.cleaned = env.return_value.cleanup.call_count
 
     def test_each_round_is_a_new_browser(self):
         self.rounds("--count", "1")
-        self.assertEqual((self.ran, self.cleaned), ((1, "ab"), 1))
+        self.assertEqual((self.ran, self.launched, self.cleaned), ((1, "AB"), 1, 1))
         self.rounds()
-        self.assertEqual((self.ran, self.cleaned), ((10, "ab" * 10), 10))
+        self.assertEqual(
+            (self.ran, self.launched, self.cleaned), ((10, "AB" * 10), 10, 10)
+        )
 
     def test_a_failure_cleans_up_and_ends_the_run(self):
         with self.assertRaisesRegex(RuntimeError, "no detach"):
             self.rounds(side_effect=RuntimeError("no detach"))
-        self.assertEqual((self.ran, self.cleaned), ((1, "a"), 1))
+        self.assertEqual((self.ran, self.cleaned), ((1, "A"), 1))
+
+    def test_event_read_during_cleanup_fails_the_round(self):
+        with self.assertRaisesRegex(RuntimeError, "B events.*canceled_by_user"):
+            self.rounds(late=[{"event": "detach", "reason": "canceled_by_user"}])
+        self.assertEqual((self.ran, self.cleaned), ((1, "AB"), 1))
 
     @patch("sys.stderr", Mock())
     def test_rejects_an_empty_run(self):
