@@ -1,0 +1,19 @@
+# Helium feasibility probe
+
+This test harness runs in a new Helium data directory on macOS. It is an experiment for two synthetic profiles and a loopback server. It has no production installer or general-purpose browser command interface.
+
+From this directory, run `./verify.sh` for a deterministic build and offline checks. It requires Node and npm, Rust with Clippy and rustfmt, Python 3.9+ and the macOS Swift toolchain. The policy tests use a fake browser API. The other tests exercise the Rust relay and HTTP fixture.
+
+## Local browser checks
+
+Run only on a Mac with stock Helium in /Applications. The driver starts its own windows and may interrupt foreground work during setup. It creates a private directory, a disposable extension ID and host registration, two profiles and two loopback origins. It checks the browser process, extension ID, profile marker, host parent PID and independent installation IDs before testing. The browser and test directory are removed on normal exit. The harness does not grant OS permissions.
+
+- `python3 run.py preflight` checks discovery, refuses commands from unapproved clients and verifies unchanged tab lists and fixture counters. It never grants access.
+- `python3 run.py inspect` lists the test windows’ native button labels on an unlocked desktop.
+- `python3 run.py smoke` exercises denial and approval through the toolbar, opens a background page, checks a navigating click and stale reference, validates the receipt screenshot, and closes the test tab.
+- `python3 run.py concurrent` attempts cross-session operations on two tabs.
+- `python3 run.py reset` checks outstanding sessions after the last attached tab closes.
+
+The interactive checks require an unlocked desktop with Accessibility available to the Swift runner. The runner only presses controls after matching the isolated process, foreground marker and expected approval details. No grant is sent through the native host.
+
+These checks do not establish the full window-state matrix, native Stop or disruption guarantees. Run results from the real browser must be recorded separately from offline tests. A private data directory isolates browser state but does not protect against other processes running as the same macOS user.

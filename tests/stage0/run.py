@@ -1,0 +1,312 @@
+"""Run the Stage 0 probe in a new private Helium data root on macOS."""
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import secrets
+import shutil
+import socket
+import struct
+import subprocess as sp
+import tempfile
+import time
+from pathlib import Path
+
+import trials
+from fixture import Site
+
+HERE = Path(__file__).resolve().parent
+APP = Path("/Applications/Helium.app")
+EXE = APP / "Contents/MacOS/Helium"
+PROFILES = {"A": "Default", "B": "Profile 1"}
+
+
+def require(check, reason):
+    if not check:
+        raise RuntimeError(reason)
+
+
+def exact(sock, size):
+    data = bytearray()
+    while len(data) < size:
+        chunk = sock.recv(size - len(data))
+        if not chunk:
+            raise EOFError("native host disconnected")
+        data.extend(chunk)
+    return bytes(data)
+
+
+def receive(sock):
+    (size,) = struct.unpack("=I", exact(sock, 4))
+    require(0 < size <= 16 * 1024 * 1024, "bad frame length")
+    return json.loads(exact(sock, size))
+
+
+class Client:
+    def __init__(self, sock, pid, extension, origin):
+        sock.settimeout(20)
+        self.sock = sock
+        self.events = []
+        require(struct.unpack("=i", exact(sock, 4))[0] == pid, "wrong browser PID")
+        hello = receive(sock)
+        require(
+            hello["extension"] == extension and hello["origin"] == origin,
+            "wrong test scope",
+        )
+        self.alias = hello["alias"]
+        self.install = hello["install"]
+
+    def call(self, op, proof="", error=None, **args):
+        request = secrets.token_hex(8)
+        payload = json.dumps(dict(args, op=op, proof=proof, id=request)).encode()
+        self.sock.sendall(struct.pack("=I", len(payload)) + payload)
+        while True:
+            msg = receive(self.sock)
+            if "event" in msg:
+                self.events.append(msg)
+                continue
+            require(msg.get("request") == request, "mismatched response")
+            require(
+                msg.get("error") == error,
+                f"{op} expected {error}, got {msg.get('error')}",
+            )
+            return msg if error else msg["result"]
+
+
+class Environment:
+    def __init__(self, site):
+        self.site = site
+        self.root = Path(tempfile.mkdtemp(prefix="hctl-", dir="/private/tmp"))
+        self.data = self.root / "User Data"
+        self.ext = self.root / "extension"
+        self.lock = self.data / "SingletonLock"
+        self.pid = None
+        self.clients = {}
+        self.listener = socket.socket(socket.AF_UNIX)
+        self.guards = {a: f"{site.origin}/{site.new(a)}/guard" for a in PROFILES}
+
+    def prepare(self):
+        require(self.root.stat().st_mode & 0o777 == 0o700, "insecure data root")
+        self.listener.bind(str(self.root / "driver.sock"))
+        self.listener.listen(2)
+        self.listener.settimeout(18)
+        self.data.mkdir()
+        shutil.copytree(
+            HERE / "dist", self.ext, ignore=shutil.ignore_patterns("consent")
+        )
+        host = self.root / "probe"
+        shutil.copyfile(HERE / "host/target/debug/heliumctl-probe", host)
+        host.chmod(0o700)
+        private = sp.check_output(["openssl", "genpkey", "-algorithm", "ed25519"])
+        pub = sp.check_output(
+            ["openssl", "pkey", "-pubout", "-outform", "DER"], input=private
+        )
+        self.eid = "".join(
+            chr(97 + int(i, 16)) for i in hashlib.sha256(pub).hexdigest()[:32]
+        )
+        origin = f"chrome-extension://{self.eid}/"
+        (self.root / "origin").write_text(origin)
+        name = "dev.heliumctl.test_" + secrets.token_hex(8)
+        config = {"origin": self.site.origin, "guards": self.guards, "host": name}
+        (self.ext / "config.js").write_text("const config = " + json.dumps(config))
+        manifest = {
+            "manifest_version": 3,
+            "name": "heliumctl test",
+            "version": "0.0.1",
+            "key": base64.b64encode(pub).decode(),
+            "incognito": "not_allowed",
+            "permissions": ["nativeMessaging", "storage", "debugger", "tabs"],
+            "background": {"service_worker": "worker.js"},
+            "action": {
+                "default_title": "heliumctl test",
+                "default_popup": "popup.html",
+            },
+        }
+        (self.ext / "manifest.json").write_text(json.dumps(manifest))
+        folder = self.data / "NativeMessagingHosts"
+        folder.mkdir()
+        self.registration = folder / (name + ".json")
+        self.manifest = {
+            "name": name,
+            "path": str(host),
+            "type": "stdio",
+            "description": "heliumctl probe",
+            "allowed_origins": [origin],
+        }
+        for alias, directory in PROFILES.items():
+            profile = self.data / directory
+            profile.mkdir()
+            downloads = self.root / ("downloads-" + alias)
+            downloads.mkdir()
+            (profile / "Preferences").write_text(
+                json.dumps(
+                    {
+                        "download": {
+                            "default_directory": str(downloads),
+                            "prompt_for_download": True,
+                        },
+                        "profile": {"name": "heliumctl test " + alias},
+                    }
+                )
+            )
+
+    def verify(self):
+        require(
+            self.pid and os.readlink(self.lock).endswith(f"-{self.pid}"),
+            "wrong data root",
+        )
+        cmd = sp.check_output(["ps", "-p", str(self.pid), "-o", "command="], text=True)
+        require(
+            cmd.startswith(f"{EXE} --user-data-dir={self.data} --no-first-run ")
+            and f"--load-extension={self.ext} " in cmd,
+            "unverified Helium instance",
+        )
+
+    def launch(self):
+        for alias, profile in PROFILES.items():
+            sp.run(
+                [
+                    "/usr/bin/open",
+                    "-na",
+                    str(APP),
+                    "--args",
+                    f"--user-data-dir={self.data}",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    f"--load-extension={self.ext}",
+                    f"--profile-directory={profile}",
+                    "--window-size=1100,740",
+                    self.guards[alias],
+                ],
+                check=True,
+            )
+            if not self.pid:
+                for _ in range(100):
+                    time.sleep(0.1)
+                    if self.lock.is_symlink():
+                        self.pid = int(os.readlink(self.lock).rsplit("-", 1)[1])
+                        break
+            self.verify()
+            local = self.data / profile / "Local Extension Settings" / self.eid
+            for _ in range(120):
+                if local.is_dir():
+                    break
+                time.sleep(0.1)
+            require(local.is_dir(), f"missing extension in {profile}")
+            sock, _ = self.listener.accept()
+            try:
+                client = Client(sock, self.pid, self.eid, self.site.origin)
+                require(client.alias == alias, "unexpected alias")
+                require(
+                    all(c.install != client.install for c in self.clients.values()),
+                    "duplicate ID",
+                )
+                self.clients[alias] = client
+            except Exception:
+                sock.close()
+                raise
+            require(
+                self.site.snapshot()[self.guards[alias].split("/")[-2], "guard"] == 1,
+                "wrong foreground marker",
+            )
+            print(
+                f"{alias}: verified test PID, profile, extension, native host and fixture"
+            )
+
+    def cleanup(self):
+        for c in self.clients.values():
+            c.sock.close()
+        self.listener.close()
+        if self.pid:
+            self.verify()
+            sp.run(
+                [
+                    "swift",
+                    "-e",
+                    f"import AppKit; _ = NSRunningApplication(processIdentifier:{self.pid})?.terminate()",
+                ],
+                check=True,
+            )
+            for _ in range(100):
+                if sp.run(
+                    ["ps", "-p", str(self.pid)], check=False, stdout=sp.DEVNULL
+                ).returncode:
+                    break
+                time.sleep(0.1)
+            else:
+                raise RuntimeError("test browser still running, preserving test root")
+        require(
+            not self.lock.is_symlink() or self.pid,
+            "unknown owner, preserving test root",
+        )
+        require(
+            self.root.parent == Path("/private/tmp")
+            and self.root.name.startswith("hctl-")
+            and not self.root.is_symlink()
+            and self.root.stat().st_uid == os.getuid(),
+            "wrong owner",
+        )
+        shutil.rmtree(self.root)
+        print("Removed private test root")
+
+
+def preflight(env):
+    for c in env.clients.values():
+        baseline = c.call("baseline")
+        require(
+            len(baseline["windows"]) == 1 and len(baseline["tabs"]) == 1,
+            "unexpected tabs",
+        )
+        time.sleep(baseline["delay"] / 1000 + 0.05)
+        proof = secrets.token_hex(32)
+        grant = c.call("start", proof)
+        require(
+            grant["exit"] == 3 and grant["dispatched"] is False, "approval required"
+        )
+        c.call("open", proof, error="pending", run=env.site.new(c.alias), page="start")
+        c.call("open", secrets.token_hex(32), error="unknown_session")
+        require(
+            c.call("baseline")["tabs"] == baseline["tabs"],
+            "tab changed without consent",
+        )
+        print(c.alias, "blocked pending and unknown sessions")
+    require(sum(env.site.snapshot().values()) == 2, "unexpected fixture request")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "suite", choices=["preflight", "inspect", "smoke", "concurrent", "reset"]
+    )
+    suite = parser.parse_args().suite
+    if suite != "preflight":
+        sp.run([trials.RUNNER, "check"], check=True)
+    os.umask(0o077)
+    with Site() as site:
+        env = Environment(site)
+        try:
+            env.prepare()
+            env.registration.write_text(json.dumps(env.manifest))
+            env.launch()
+            if suite == "preflight":
+                preflight(env)
+            else:
+                for client in env.clients.values():
+                    if suite == "inspect":
+                        print(trials.ui(env, client, "inspect"))
+                    elif suite == "smoke":
+                        trials.request(env, client, "Deny")
+                        trials.background(env, client)
+                    elif suite == "concurrent":
+                        for _ in range(5):
+                            trials.concurrent(env, client)
+                    elif suite == "reset":
+                        trials.last_detach(env, client)
+        finally:
+            env.cleanup()
+
+
+if __name__ == "__main__":
+    main()
