@@ -401,6 +401,13 @@ def unexpected(env, client, page):
     )
     child = None
     effects = {(run, page): 1}
+    expected = (
+        {"dispatch", "tab_created", "new_tab_opened", "window_open_requested"}
+        if page in ("blank", "popup")
+        else {"dispatch", "dialog_open"}
+    )
+    require("dialog_closed" not in names, "dialog resolved before observation")
+    require(set(names) <= expected, "unexpected UI event")
     result = response.get("result", {})
     if page in ("blank", "popup"):
         effects[run, "child"] = 1
@@ -432,7 +439,6 @@ def unexpected(env, client, page):
             == [(page, tab)],
             "unexpected dialog",
         )
-        require("dialog_closed" not in names, "dialog resolved before observation")
         if page == "beforeunload":
             require(response.get("error") == "dialog_open", "close was not held")
         else:

@@ -103,3 +103,13 @@ class UnexpectedTests(unittest.TestCase):
             self.observe("alert", focus=99)
         with self.assertRaisesRegex(RuntimeError, "unexplained"):
             self.observe("alert", stranger=True)
+
+    def test_cannot_mix_tab_and_dialog_events(self):
+        with self.assertRaisesRegex(RuntimeError, "unexpected UI"):
+            self.observe("alert", extra=[{"event": "tab_created", "tabId": 3}])
+        with self.assertRaisesRegex(RuntimeError, "unexpected UI"):
+            self.observe(
+                "popup", late=[{"event": "dialog_open", "tabId": 2, "type": "alert"}]
+            )
+        with self.assertRaisesRegex(RuntimeError, "dialog resolved"):
+            self.observe("popup", late=[{"event": "dialog_closed", "accepted": True}])
