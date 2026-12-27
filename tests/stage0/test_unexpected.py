@@ -1,5 +1,6 @@
 import unittest
 from collections import Counter
+from copy import deepcopy
 from unittest.mock import Mock, patch
 
 import trials
@@ -7,13 +8,26 @@ import trials
 
 @patch("builtins.print", Mock())
 class UnexpectedTests(unittest.TestCase):
-    def observe(self, page, *, child=3, extra=(), error="outcome_unknown"):
+    def observe(
+        self,
+        page,
+        *,
+        child=3,
+        extra=(),
+        error="outcome_unknown",
+        late=(),
+        focus=0,
+        stranger=False,
+    ):
         client = Mock(alias="A", events=[])
         env = Mock()
         env.site.new.return_value = "run"
         effects = Counter({("run", page): 1})
-        before = {"A": {"focusChanges": 0, "tabs": [{"id": 1}]}}
         after = {"A": {"focusChanges": 0, "tabs": [{"id": 1}, {"id": 2}]}}
+        before = deepcopy(after)
+        after["A"]["focusChanges"] += focus
+        if stranger:
+            after["A"]["tabs"].append({"id": 90})
         actions = [{"tabId": 2}, {"text": "run", "ref": "@e1"}]
         if page == "popup":
             effects["run", "child"] = 1
@@ -21,7 +35,13 @@ class UnexpectedTests(unittest.TestCase):
             actions.extend([{"safe": True}, {"safe": True}])
         else:
             actions.append({})
-        client.call.side_effect = actions
+
+        def call(op, *args, **kwargs):
+            if op in ("inventory", "snapshot") and client.events:
+                client.events.extend(late)
+            return actions.pop(0)
+
+        client.call.side_effect = call
         env.site.snapshot.side_effect = [Counter(), effects]
 
         def reply(ticket):
@@ -33,9 +53,14 @@ class UnexpectedTests(unittest.TestCase):
             if page == "popup":
                 client.events.extend(
                     [
-                        {"event": "window_open_requested", "tabId": 2},
+                        {"event": "window_open_requested", "tabId": 2, "at": 100},
                         {"event": "tab_created", "tabId": 3},
-                        {"event": "new_tab_opened", "tabId": 2, "newTabId": child},
+                        {
+                            "event": "new_tab_opened",
+                            "tabId": 2,
+                            "newTabId": child,
+                            "requestedAt": 100,
+                        },
                     ]
                 )
                 return {"result": {"exit": 0, "events": ["new_tab_opened"]}}
@@ -45,7 +70,7 @@ class UnexpectedTests(unittest.TestCase):
         client.receive_reply.side_effect = reply
         with (
             patch.object(trials, "request", return_value="proof"),
-            patch.object(trials, "baseline", side_effect=[before, after]),
+            patch.object(trials, "baseline", side_effect=[before, after, before]),
         ):
             trials.unexpected(env, client, page)
         client.send.assert_called_once_with("click", "proof", ref="@e1")
@@ -63,3 +88,18 @@ class UnexpectedTests(unittest.TestCase):
             self.observe("alert", extra=[{"event": "dialog_closed"}])
         with self.assertRaisesRegex(RuntimeError, "missing dialog context"):
             self.observe("alert", error="stale_ref")
+
+    def test_rejects_late_dispatch_or_dialog_resolution(self):
+        with self.assertRaisesRegex(RuntimeError, "input sequence"):
+            self.observe(
+                "popup",
+                late=[{"event": "dispatch", "tabId": 3, "type": "mousePressed"}],
+            )
+        with self.assertRaisesRegex(RuntimeError, "dialog resolved"):
+            self.observe("alert", late=[{"event": "dialog_closed"}])
+
+    def test_rejects_unexplained_focus_or_tab_changes(self):
+        with self.assertRaisesRegex(RuntimeError, "unexplained"):
+            self.observe("alert", focus=99)
+        with self.assertRaisesRegex(RuntimeError, "unexplained"):
+            self.observe("alert", stranger=True)

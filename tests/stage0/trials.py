@@ -355,10 +355,11 @@ def unexpected(env, client, page):
     require(page in UNEXPECTED, "unknown test page")
     proof = request(env, client)
     run = env.site.new(client.alias)
-    counts, before = env.site.snapshot(), baseline(env)
+    counts = env.site.snapshot()
     tab = client.call("open", proof, run=run, page=page)["tabId"]
     snap = client.call("snapshot", proof)
     require(run in snap["text"] and snap.get("ref"), "unexpected target")
+    before = baseline(env)
     client.events.clear()
     response = client.receive_reply(client.send("click", proof, ref=snap["ref"]))
     if page == "beforeunload":
@@ -367,13 +368,6 @@ def unexpected(env, client, page):
         )
         response = client.receive_reply(client.send("close", proof))
     after = baseline(env)
-    events = list(client.events)
-    names = [e["event"] for e in events]
-    print(client.alias, page, names, response.get("error", "acknowledged"))
-    print(
-        "focus changes",
-        {k: after[k]["focusChanges"] - v["focusChanges"] for k, v in before.items()},
-    )
     if page in ("blank", "popup"):
         # Wait for the temporary fixture to finish itself. Do not operate on the child.
         for _ in range(80):
@@ -381,8 +375,20 @@ def unexpected(env, client, page):
                 break
             time.sleep(0.1)
         require(client.call("inventory")["safe"], "child did not finish")
+    else:
+        client.call("snapshot", proof, error="dialog_open")
+    final = baseline(env)
+    events = list(client.events)
+    names = [e["event"] for e in events]
+    print(client.alias, page, names, response.get("error", "acknowledged"))
+    print("focus and tabs", [state[client.alias] for state in (before, after, final)])
     require(
-        all(before[k] == after[k] for k in before if k != client.alias),
+        all(
+            before[k] == state[k]
+            for k in before
+            if k != client.alias
+            for state in (after, final)
+        ),
         "other profile changed",
     )
     require(
@@ -393,6 +399,7 @@ def unexpected(env, client, page):
     require(
         not any(e["event"] == "attach" for e in client.events), "unexpected attachment"
     )
+    child = None
     effects = {(run, page): 1}
     result = response.get("result", {})
     if page in ("blank", "popup"):
@@ -409,7 +416,10 @@ def unexpected(env, client, page):
         child = next(e["tabId"] for e in events if e["event"] == "tab_created")
         reported = next(e for e in events if e["event"] == "new_tab_opened")
         require(
-            reported["tabId"] == tab and reported["newTabId"] == child,
+            reported["tabId"] == tab
+            and reported["newTabId"] == child
+            and reported["requestedAt"]
+            == next(e["at"] for e in events if e["event"] == "window_open_requested"),
             "misattributed popup",
         )
         require(
@@ -418,7 +428,8 @@ def unexpected(env, client, page):
         )
     else:
         require(
-            [e["type"] for e in events if e["event"] == "dialog_open"] == [page],
+            [(e["type"], e["tabId"]) for e in events if e["event"] == "dialog_open"]
+            == [(page, tab)],
             "unexpected dialog",
         )
         require("dialog_closed" not in names, "dialog resolved before observation")
@@ -436,6 +447,12 @@ def unexpected(env, client, page):
                 ),
                 "missing dialog context",
             )
-        client.call("snapshot", proof, error="dialog_open")
+    target = before[client.alias]
+    observed = after[client.alias]
+    remaining = [t for t in observed["tabs"] if t["id"] != child]
+    require(
+        {**observed, "tabs": remaining} == target and final[client.alias] == target,
+        "unexplained focus or tab change",
+    )
     require(env.site.snapshot() - counts == effects, "wrong fixture effects")
     print(client.alias, page, "unexpected UI trial passed")

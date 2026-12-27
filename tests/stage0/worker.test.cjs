@@ -847,13 +847,13 @@ test("a delayed event for a tab the worker opened is never a page's new tab", as
   assert.deepEqual([...(await click()).events], ["window_open_requested"]);
 });
 test("a new tab is not claimed when it is missing, older or possibly another's", async () => {
-  for (const reason of ["missing", "older", "unasked", "other request", "other open"]) {
+  for (const reason of ["missing", "older", "recent", "same tick", "unasked", "other request", "other open"]) {
     const { call, chrome, click, clock, decide, emit, hook, listeners, tick } =
       await dialogFixture(2);
     // An opener is only the active tab, so naming a leased one proves nothing.
     const created = () => listeners.created({ id: 50, openerTabId: 9 });
-    if (reason === "older") created();
-    tick(1000);
+    if (["older", "recent", "same tick"].includes(reason)) created();
+    tick(reason === "recent" ? 150 : reason === "same tick" ? 0 : 1000);
     hook.input = (input) => {
       if (input !== "mouseReleased") return;
       if (reason === "unasked") return created();

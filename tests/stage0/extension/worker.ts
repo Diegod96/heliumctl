@@ -29,6 +29,7 @@ type Session = {
   node?: number;
   generation: number;
   events: string[];
+  creationFloor?: number;
   dialog?: string;
   closing?: { timer?: number }; // The close attempt a person has not cancelled.
   queue: Promise<unknown>;
@@ -41,9 +42,10 @@ const created = new Map<number, string>();
 let focusChanges = 0;
 let changes = 0;
 // Recent page requests for a tab, each bound to the events of the action that made it.
-type Ask = { s: Session; events: string[]; at: number; matched?: boolean };
+type Ask = { s: Session; events: string[]; at: number; floor: number; matched?: boolean };
 let asks: Ask[] = [];
-let strays: { id: number; at: number }[] = []; // Recent tabs not matched to a request.
+let creation = 0;
+let strays: { id: number; at: number; sequence: number }[] = []; // Recent tabs not matched to a request.
 const made = new Set<number>(); // Every tab the worker opened, owned or not.
 let creating = 0;
 function changed() {
@@ -234,7 +236,7 @@ chrome.debugger.onEvent.addListener(({ tabId }, method, args: any) => {
   }
   if (method === "Page.windowOpen") {
     const at = performance.now();
-    asks.push({ s, events: s.events, at });
+    asks.push({ s, events: s.events, at, floor: s.creationFloor ?? creation });
     note(s, "window_open_requested", { at });
     claimTab();
   }
@@ -245,7 +247,7 @@ chrome.tabs.onCreated.addListener((tab) => {
   const { id, openerTabId } = tab;
   const at = performance.now();
   tell({ event: "tab_created", tabId: id, openerTabId, at });
-  strays.push({ id: id!, at });
+  strays.push({ id: id!, at, sequence: ++creation });
   claimTab();
 });
 // Chromium names the active tab as opener, or none, when a background tab opens one.
@@ -258,7 +260,9 @@ function claimTab() {
   strays = strays.filter((t) => now - t.at < 1000 && !made.has(t.id));
   for (const ask of asks) {
     const { s, events, at } = ask;
-    const [tab, ...more] = strays.filter((t) => Math.abs(t.at - at) < 1000);
+    const [tab, ...more] = strays.filter(
+      (t) => t.sequence > ask.floor && Math.abs(t.at - at) < 1000,
+    );
     if (
       !tab ||
       more.length ||
@@ -473,6 +477,7 @@ async function action(s: Session, m: Request0) {
   if (m.op === "close") {
     const id = s.tab!;
     s.events = [];
+    delete s.creationFloor;
     const attempt = (s.closing = {});
     limitClose(attempt);
     // Not awaited. Chromium answers only once the tab is destroyed.
@@ -513,7 +518,11 @@ async function action(s: Session, m: Request0) {
         )
           fail("blocked_target");
       } while (classifying);
-      if (!sent) s.events = []; // Only what follows the input belongs to it.
+      if (!sent) {
+        // Event order also distinguishes an earlier tab in the same clock tick.
+        s.creationFloor = creation;
+        s.events = [];
+      }
       sent = true;
       const ack = command(s, "Input.dispatchMouseEvent", {
         type,
