@@ -2,8 +2,10 @@
 
 The driver supplies two native UI operations on the selected profile:
 - "native-stop" presses Stop on Helium's own debugger warning.
-- "reload" navigates the revoked tab titled "heliumctl <code>" once, waits for it
-  to load, then selects the foreground marker tab again.
+- "reload" gets the revoked tab's fixture run ID in place of an approval code. It
+  navigates the tab titled "heliumctl <run>" once, waits for it to load, then
+  selects the foreground marker tab again.
+Either must exit nonzero if its control is missing or ambiguous.
 
 The worker does not report attachments. After Stop these trials show refused
 commands and no dispatch, but cannot rule out a silent debugger reattachment.
@@ -98,7 +100,8 @@ def active_stop(env, client):
     other.events.clear()
 
     clicks = [client.send("click", active, ref=ref) for _ in range(CLICKS)]
-    client.call("baseline")  # The worker has now queued every click.
+    # The worker answers in order, so this also confirms that every click is queued.
+    require(client.call("status", idle)["state"] == "active", "idle session ended")
     client.result(clicks[0])
     require(observed(client) == click_events(tab), "wrong events before Stop")
     trials.ui(env, client, "native-stop")

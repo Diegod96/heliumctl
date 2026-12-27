@@ -65,14 +65,20 @@ class Profile(run.Client):
             )
         s = self.sessions.get(proof)
         self.log.append((self.alias, op, s and s["n"]))
+        # A refusal proves nothing if the request was malformed.
+        if op == "click":
+            assert args["ref"] in [x.get("ref") for x in self.sessions.values()]
+        elif op == "open":
+            assert args["run"] in self.site.runs and args["run"][0] == self.alias
+            assert args["page"] in ("start", "controls")
         if op == "baseline":
-            if self.fault == "early detach" and self.queue:
-                self.detach(2)
             self.reply(ticket, delay=0, tabs=list(self.tabs))
         elif op == "start":
             scope = dict(alias=self.alias, origin=self.site.origin)
             self.reply(ticket, id=code, code=code, exit=3, dispatched=False, **scope)
         elif op == "status":
+            if self.fault == "early detach":
+                self.detach(2)
             self.reply(ticket, state=s["state"])
             while self.stopping:  # The popup's message lands after this reply.
                 self.stopping.pop()["state"] = "session_stopped"
@@ -84,6 +90,8 @@ class Profile(run.Client):
             self.tabs.append(len(self.tabs) + 1)
             s.update(tab=self.tabs[-1], run=args["run"], page=args["page"])
             self.load(s["run"], s["page"])
+            if self.fault == "idle ended early" and self.alias == "A":
+                self.sessions[list(self.sessions)[1]]["state"] = "profile_stopped"
             self.reply(ticket, tabId=s["tab"])
         elif "tab" not in s:
             self.reply(ticket, "unowned")
@@ -94,7 +102,7 @@ class Profile(run.Client):
         elif op == "close":
             if self.fault == "dispatch during control":
                 self.peer.dispatch(2, "mousePressed")
-            if self.fault == "dispatch during close":
+            if self.fault == "dispatch during close" and self.alias == "A":
                 self.dispatch(3, "mousePressed")
             self.detach(s["tab"], "target_closed")
             self.reply(ticket, closed=s["tab"])
@@ -209,7 +217,8 @@ class StopTests(unittest.TestCase):
                     + steps("A", 0, "open", "snapshot")
                     + steps("A", None, "baseline")
                     + steps("A", 0, "click") * stop_trials.CLICKS
-                    + steps("A", None, "baseline", "native-stop", "reload")
+                    + steps("A", 1, "status")
+                    + steps("A", None, "native-stop", "reload")
                     + steps("A", 0, "click", "open")
                     + steps("A", 1, "click", "open")
                     + steps("B", 0, "click", "snapshot", "close")
@@ -221,6 +230,7 @@ class StopTests(unittest.TestCase):
             stop_trials.active_stop,
             {
                 "first click": "expected None, got outcome_unknown",
+                "idle ended early": "idle session ended",
                 "early detach": "wrong events before Stop",
                 "wrong tab": "wrong events before Stop",
                 "unsupported": "no Stop control",
