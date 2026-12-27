@@ -148,7 +148,8 @@ def concurrent(env, client):
 
 def last_detach(env, client):
     a, b = request(env, client), request(env, client)
-    client.call("open", a, run=env.site.new(client.alias), page="start")
+    client.events.clear()
+    tab = client.call("open", a, run=env.site.new(client.alias), page="start")["tabId"]
     pending = secrets.token_hex(32)
     grant = client.call("start", pending)
     waiting = client.send("wait", pending, requestId=grant["id"])
@@ -157,20 +158,28 @@ def last_detach(env, client):
         and waiting not in client.responses,
         "wait did not remain pending",
     )
-    started = time.monotonic()
     client.call("close", a)
     client.result(waiting, error="profile_reset")
     client.call("open", b, error="profile_reset")
-    delay = client.call("start", secrets.token_hex(32), error="profile_cooling_down")[
-        "delay"
-    ]
-    elapsed = time.monotonic() - started
-    require(6000 - elapsed * 1000 <= delay <= 6000, "invalid cooldown")
-    time.sleep(max(0, 5.75 - elapsed))
-    client.call("start", secrets.token_hex(32), error="profile_cooling_down")
+    detached = [e for e in client.events if e["event"] == "detach"]
+    require(
+        [(e["tabId"], e["reason"]) for e in detached] == [(tab, "target_closed")],
+        "unconfirmed final detach",
+    )
+    # Probe at once, then within 250 ms of the deadline, all on the worker's clock.
+    for limit in (6000, 250):
+        refused = client.call(
+            "start", secrets.token_hex(32), error="profile_cooling_down"
+        )
+        # The worker rounds delay up, so this can overstate the hold by up to 1 ms.
+        # round() only absorbs float error.
+        hold = round(refused["at"] + refused["delay"] - detached[0]["at"], 3)
+        require(0 < refused["delay"] <= limit and hold >= 6000, "invalid cooldown")
+        time.sleep(max(0, refused["delay"] / 1000 - 0.25))
     time.sleep(0.35)
     for proof in [b, pending]:
-        client.call("open", proof, error="profile_reset")
+        expired = client.call("open", proof, error="profile_reset")
+        require(expired["delay"] == 0, "hold still active")
     fresh = request(env, client)
     client.call("stop", fresh)
     print(client.alias, "pending wait reset and fresh approval")
