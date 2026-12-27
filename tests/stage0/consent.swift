@@ -158,9 +158,8 @@ if op == "focus" {
   print(front, main, minimized)
   exit(0)
 }
-let native = tree(win)
 if op == "inspect" {
-  for e in native where ["AXButton", "AXMenuButton", "AXPopUpButton"].contains(role(e)) {
+  for e in tree(win) where ["AXButton", "AXMenuButton", "AXPopUpButton"].contains(role(e)) {
     print(role(e), label(e))
   }
   exit(0)
@@ -172,33 +171,47 @@ func buttons(_ elements: [AXUIElement], _ title: String) -> [AXUIElement] {
 }
 let stopTitle = "Stop heliumctl test from debugging your browser"
 if op == "warning" {
-  func toolbarLabels(_ e: AXUIElement, depth: Int = 0) -> [String] {
+  // Absence requires a complete native read, including the Stop bubble outside
+  // the toolbar. Never descend into a page or extension web area.
+  var toolbarCount = 0
+  var toolbarNames = Set<String>()
+  var hasGuard = false
+  var warning = false
+  func inspectNative(_ e: AXUIElement, depth: Int = 0, inToolbar: Bool = false) {
     let kind = role(e)
-    require(!kind.isEmpty && depth < 28, "incomplete toolbar")
+    require(!kind.isEmpty && depth <= 28, "incomplete native inspection")
+    if kind == "AXWebArea" {
+      if (attr(e, "AXURL") as? URL)?.absoluteString == origin + "/" + marker + "/guard" {
+        hasGuard = true
+      }
+      return
+    }
+    if kind == "AXToolbar" { toolbarCount += 1 }
+    let toolbar = inToolbar || kind == "AXToolbar"
     if ["AXButton", "AXMenuButton", "AXPopUpButton"].contains(kind) {
       let names = label(e)
-      require(!names.isEmpty, "unreadable toolbar control")
-      return names
+      let systemControl = [
+        "AXCloseButton", "AXMinimizeButton", "AXZoomButton", "AXFullScreenButton",
+      ]
+      .contains(string(e, "AXSubrole"))
+      require(!names.isEmpty || (!toolbar && systemControl), "unreadable native control")
+      if toolbar { toolbarNames.formUnion(names) }
+      if names.contains("Debugging started") || names.contains(stopTitle) { warning = true }
     }
     var count: CFIndex = 0
     require(
       AXUIElementGetAttributeValueCount(e, kAXChildrenAttribute as CFString, &count) == .success,
-      "cannot count toolbar children")
-    if count == 0 { return [] }
+      "cannot count native children")
+    if count == 0 { return }
     let children = attr(e, "AXChildren") as? [AXUIElement] ?? []
-    require(children.count == count, "incomplete toolbar children")
-    return children.flatMap { toolbarLabels($0, depth: depth + 1) }
+    require(children.count == count, "incomplete native children")
+    for child in children { inspectNative(child, depth: depth + 1, inToolbar: toolbar) }
   }
-  let toolbar = unique(native.filter { role($0) == "AXToolbar" }, "missing or ambiguous toolbar")
-  let names = toolbarLabels(toolbar)
+  inspectNative(win)
   require(
-    names.contains("Extensions") && names.contains("Reload")
-      && native.contains {
-        role($0) == "AXWebArea"
-          && (attr($0, "AXURL") as? URL)?.absoluteString == origin + "/" + marker + "/guard"
-      },
-    "cannot verify test toolbar")
-  print(names.contains("Debugging started") || !buttons(native, stopTitle).isEmpty ? 1 : 0)
+    toolbarCount == 1 && hasGuard && toolbarNames.contains("Extensions")
+      && toolbarNames.contains("Reload"), "cannot verify test toolbar")
+  print(warning ? 1 : 0)
   exit(0)
 }
 require(["Allow", "Deny", "Stop", "native-stop", "reload"].contains(op), "unknown request")
@@ -249,6 +262,7 @@ if op == "native-stop" {
 }
 require(
   code.range(of: "^[0-9a-f]{8}$", options: .regularExpression) != nil, "unknown consent request")
+let native = tree(win)
 let pinned = buttons(native, "heliumctl test")
 if pinned.isEmpty {
   press(unique(buttons(native, "Extensions"), "Extensions button unavailable"))
