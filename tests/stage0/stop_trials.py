@@ -19,6 +19,7 @@ from trials import require
 
 # Each click holds the queue for 500 ms, so the queue outlasts the 12 s UI timeout.
 CLICKS = 30
+DETACHED = "Detached while handling command."  # From Chromium, before any input.
 
 
 def approve(env, client):
@@ -66,6 +67,13 @@ def click_events(tab):
     return [("dispatch", tab, "mousePressed"), ("dispatch", tab, "mouseReleased")]
 
 
+def outcome(client, ticket):
+    try:
+        client.result(ticket)
+    except RuntimeError as error:
+        return str(error).partition("got ")[2]
+
+
 def blocked(env, client, proof, ref, reason):
     client.call("click", proof, ref=ref, error=reason)
     run = env.site.new(client.alias)
@@ -106,31 +114,33 @@ def active_stop(env, client):
     require(observed(client) == click_events(tab), "wrong events before Stop")
     trials.ui(env, client, "native-stop")
 
-    # Responses and events share one ordered stream.
+    # Responses and events share one ordered stream. On Stop, Chromium rejects a
+    # pending command first and sends the detach event after it.
     stop = ("detach", tab, "canceled_by_user")
-    done, interrupted, rest = 1, None, iter(clicks[1:])
-    for click in rest:
-        try:
-            client.result(click)
-        except RuntimeError as error:
-            interrupted = str(error)
-            break
-        require(stop not in observed(client), "click succeeded after Stop")
-        done += 1
-    for click in rest:
-        client.result(click, error="profile_stopped")
+    done, sent = 1, None
+    for click in clicks[1:]:
+        error = outcome(client, click)
+        seen = observed(client)
+        stopped = stop in seen
+        if error is None and sent is None and not stopped:
+            done += 1
+            continue
+        if sent is not None:  # A lost acknowledgment invalidates the queue at once.
+            expected = "profile_stopped" if stopped else "stale_ref"
+        else:
+            sent = len(seen) - stopped
+            if sent > 2 * done:  # Its effect is uncertain, and it must say so.
+                expected = "outcome_unknown"
+            else:
+                expected = "profile_stopped" if stopped else DETACHED
+        require(error == expected, f"expected {expected}, got {error} after {seen[-1]}")
+    state = client.call("status", active)["state"]
     seen = observed(client)
-    sent = len(seen) - 1
     require(
-        seen == (click_events(tab) * CLICKS)[:sent] + [stop],
-        f"unconfirmed native Stop or wrong dispatch: {seen}",
-    )
-    # A click already sent has an uncertain effect, and it must say so.
-    partial = sent - 2 * done
-    expected = "outcome_unknown" if partial else "profile_stopped"
-    require(
-        0 <= partial <= 2 and interrupted == f"expected None, got {expected}",
-        f"wrong result for the interrupted click: {interrupted}",
+        state == "profile_stopped"
+        and sent in range(2 * done, 2 * done + 3)
+        and seen == (click_events(tab) * CLICKS)[:sent] + [stop],
+        f"unconfirmed native Stop or wrong dispatch: {state} {seen}",
     )
 
     require(env.site.snapshot()[run, "controls"] == 1, "unexpected navigation")

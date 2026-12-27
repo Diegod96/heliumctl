@@ -6,12 +6,14 @@ import run
 import stop_trials
 from fixture import Site
 
-# What the worker sends when Stop lands. "queue" answers the clicks still waiting.
+# What the worker sends when Stop lands. A queue step answers every waiting click.
 STOPS = {
     None: "press detach unknown queue",
     "between clicks": "detach stopped queue",
     "after both events": "press release detach unknown queue",
-    "no callback": "press unknown queue",
+    "pending command": "detached detach queue",
+    "lost acknowledgment": "press unknown stale-queue detach",
+    "no callback": "finish",
     "early detach": "press unknown queue",
     "late detach": "press unknown queue detach",
     "wrong reason": "press closed unknown queue",
@@ -20,6 +22,8 @@ STOPS = {
     "false success": "press release detach ok queue",
     "hidden effect": "press detach stopped queue",
     "stale": "detach stale queue",
+    "early refusal": "stale detach queue",
+    "queue outlived Stop": "detached press release detach queue",
     "leaked click": "press detach unknown ok queue",
 }
 
@@ -131,13 +135,20 @@ class Profile(run.Client):
             "stopped": "profile_stopped",
             "unknown": "outcome_unknown",
             "stale": "stale_ref",
+            "detached": stop_trials.DETACHED,
         }
         for step in STOPS.get(self.fault, STOPS[None]).split():
             if step in errors:
                 self.reply(waiting.pop(0), errors[step], exit=0)
-            elif step == "queue":
+            elif step.endswith("queue"):
+                error = "stale_ref" if step == "stale-queue" else "profile_stopped"
                 for ticket in waiting:
-                    self.reply(ticket, "profile_stopped")
+                    self.reply(ticket, error)
+            elif step == "finish":
+                for ticket in waiting:
+                    self.dispatch(2)
+                    self.reply(ticket, exit=0)
+                return
             elif step == "detach":
                 self.detach(2)
             elif step == "closed":
@@ -203,7 +214,13 @@ class StopTests(unittest.TestCase):
                 self.attempt(trial, fault)
 
     def test_native_stop_order_without_retries(self):
-        for fault in (None, "between clicks", "after both events"):
+        for fault in (
+            None,
+            "between clicks",
+            "after both events",
+            "pending command",
+            "lost acknowledgment",
+        ):
             with self.subTest(fault):
                 self.assertEqual(
                     self.attempt(stop_trials.active_stop, fault),
@@ -218,7 +235,9 @@ class StopTests(unittest.TestCase):
                     + steps("A", None, "baseline")
                     + steps("A", 0, "click") * stop_trials.CLICKS
                     + steps("A", 1, "status")
-                    + steps("A", None, "native-stop", "reload")
+                    + steps("A", None, "native-stop")
+                    + steps("A", 0, "status")
+                    + steps("A", None, "reload")
                     + steps("A", 0, "click", "open")
                     + steps("A", 1, "click", "open")
                     + steps("B", 0, "click", "snapshot", "close")
@@ -235,13 +254,15 @@ class StopTests(unittest.TestCase):
                 "wrong tab": "wrong events before Stop",
                 "unsupported": "no Stop control",
                 "no callback": "unconfirmed native Stop",
-                "late detach": "unconfirmed native Stop",
-                "wrong reason": "unconfirmed native Stop",
-                "wrong event": "unconfirmed native Stop",
+                "late detach": "expected stale_ref, got profile_stopped",
+                "wrong reason": "target_closed",
+                "wrong event": "after .'error'",
                 "late dispatch": "wrong dispatch",
-                "false success": "click succeeded after Stop",
-                "hidden effect": "wrong result",
-                "stale": "wrong result",
+                "false success": "expected outcome_unknown, got None",
+                "hidden effect": "expected outcome_unknown, got profile_stopped",
+                "stale": "expected profile_stopped, got stale_ref",
+                "early refusal": "expected Detached.*got stale_ref",
+                "queue outlived Stop": "wrong dispatch",
                 "leaked click": "expected profile_stopped, got None",
                 "late reload": "unconfirmed manual navigation",
                 "idle": "expected profile_stopped, got unowned",
