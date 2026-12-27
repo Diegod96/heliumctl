@@ -32,6 +32,8 @@ async function fixture() {
       onActivated: on("activated"),
       onMoved: on("moved"),
       onDetached: on("detached"),
+      onAttached: on("attached"),
+      onReplaced: on("replaced"),
       onRemoved: on("removed"),
       onCreated: on("created"),
       onUpdated: on("updated"),
@@ -401,6 +403,8 @@ test("reject cleanup when tabs or windows change during the inventory", async ()
   for (const [event, info] of [
     ["created"],
     ["removed"],
+    ["attached"],
+    ["replaced"],
     ["updated", { status: "loading" }],
     ["updated", { url: "https://example.org/" }],
     ["windowCreated"],

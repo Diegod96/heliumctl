@@ -51,6 +51,8 @@ chrome.tabs.onActivated.addListener(() => {
 });
 chrome.tabs.onMoved.addListener(disturbed);
 chrome.tabs.onDetached.addListener(disturbed);
+chrome.tabs.onAttached.addListener(changed);
+chrome.tabs.onReplaced.addListener(changed);
 chrome.windows.onCreated.addListener(changed);
 chrome.windows.onRemoved.addListener(changed);
 chrome.windows.onFocusChanged.addListener(() => {
@@ -102,6 +104,7 @@ function revoke(s: Session, reason: string) {
     const tabId = s.tab;
     const pending = attaching.get(tabId);
     leases.delete(tabId);
+    mainFrames.delete(tabId);
     if (attached.delete(tabId) || pending) {
       clearing.add(tabId);
       void Promise.resolve(pending)
@@ -149,7 +152,6 @@ chrome.debugger.onDetach.addListener(({ tabId }, reason) => {
   if (tabId !== undefined) {
     attached.delete(tabId);
     attaching.delete(tabId); // Its response can arrive after this event.
-    mainFrames.delete(tabId);
     cleared(tabId);
   }
   if (reason !== "target_closed" || !s || !s.events.includes("closing"))
