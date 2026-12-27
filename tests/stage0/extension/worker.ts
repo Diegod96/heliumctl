@@ -32,7 +32,7 @@ type Session = {
   dialog?: string;
   closing?: boolean;
   opening: number; // When this session last tried to open a tab.
-  requests: number; // Page requests for a tab not yet matched to one.
+  requests: number[]; // When its page asked for a tab not yet matched to one.
   queue: Promise<unknown>;
 };
 const sessions = new Map<string, Session>();
@@ -222,8 +222,8 @@ chrome.debugger.onEvent.addListener(({ tabId }, method, args: any) => {
     note(s, "dialog_closed", { accepted: args.result });
   }
   if (method === "Page.windowOpen") {
-    s.opening = performance.now();
-    s.requests++;
+    const at = (s.opening = performance.now());
+    s.requests = [...s.requests.filter((r) => at - r < 1000), at];
     note(s, "window_open_requested");
     claimTab();
   }
@@ -240,16 +240,17 @@ chrome.tabs.onCreated.addListener((tab) => {
 // Match a request and a new tab within a second unless another session could explain it.
 function claimTab() {
   for (const s of leases.values()) {
-    const first = Math.min(s.opening, unclaimed);
-    if (
-      !s.requests ||
-      !(Math.abs(unclaimed - s.opening) < 1000) ||
-      [...sessions.values()].some((o) => o !== s && o.opening > first - 1000)
-    )
-      continue;
+    const n = s.requests.findIndex(
+      (at) =>
+        Math.abs(unclaimed - at) < 1000 &&
+        ![...sessions.values()].some(
+          (o) => o !== s && o.opening > Math.min(at, unclaimed) - 1000,
+        ),
+    );
+    if (n < 0) continue;
+    s.requests.splice(n, 1);
     unclaimed = -Infinity;
-    s.requests--;
-    note(s, "new_tab_opened");
+    return note(s, "new_tab_opened");
   }
 }
 chrome.tabs.onUpdated.addListener((id, info) => {
@@ -457,8 +458,7 @@ async function action(s: Session, m: Request0) {
     chrome.tabs.remove(id).catch(() => reset("profile_stopped"));
     let late = false;
     const timer = setTimeout(() => (late = true), 5000);
-    const held = () =>
-      !classifying && leases.has(id) && s.events.includes("dialog_open");
+    const held = () => attached.has(id) && s.events.includes("dialog_open");
     while (!late && leases.has(id) && !held()) await sleep(20);
     clearTimeout(timer);
     if (held()) fail("dialog_open", s.events);
@@ -481,7 +481,6 @@ async function action(s: Session, m: Request0) {
     x = Math.round((c[0] + c[4]) / 2),
     y = Math.round((c[1] + c[5]) / 2);
   s.events = [];
-  s.requests = 0;
   const started = performance.now();
   let sent = false;
   let effect = "unknown";
@@ -510,7 +509,8 @@ async function action(s: Session, m: Request0) {
     }
     effect = "confirmed"; // The input only, never what the page did with it.
     await sleep(500);
-    for (let n = 0; n < 25 && s.requests; n++) await sleep(20);
+    for (let n = 0; n < 25 && s.requests.some((at) => at >= started); n++)
+      await sleep(20);
     authorized(s);
     if (!s.events.includes("dialog_open")) {
       await check(s);
@@ -581,7 +581,7 @@ async function handle(m: Request0) {
       generation: 0,
       events: [],
       opening: -Infinity,
-      requests: 0,
+      requests: [],
       queue: Promise.resolve(),
     });
     refresh();
