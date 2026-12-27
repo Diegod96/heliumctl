@@ -1,0 +1,22 @@
+.DS_Store
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.log
+
+# Local design and test material
+/plans/
+/scratch/
+/artifacts/
+/test-results/
+/profiles/
+/sessions/
+
+# Build outputs
+target/
+node_modules/
+dist/
+coverage/
