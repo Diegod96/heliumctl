@@ -1,0 +1,12 @@
+{
+  "name": "heliumctl-stage0",
+  "private": true,
+  "scripts": {
+    "build": "tsc -p extension && cp extension/popup.html dist/",
+    "test": "npm run build && node --test *.test.cjs"
+  },
+  "devDependencies": {
+    "@types/chrome": "0.3.10",
+    "typescript": "5.9.3"
+  }
+}

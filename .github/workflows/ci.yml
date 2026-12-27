@@ -24,7 +24,7 @@ jobs:
         run: |
           test -s README.md
           git check-ignore -q plans/local.md
-          if git ls-files | grep -E '^(plans|scratch|artifacts|test-results|profiles|sessions)/'; then
+          if test -n "$(git ls-files -- plans/ scratch/ artifacts/ test-results/ profiles/ sessions/)"; then
             echo "::error::Local test or planning material is tracked"
             exit 1
           fi
@@ -37,3 +37,5 @@ jobs:
           node --version
           npm --version
           swift --version
+      - name: Build and test the isolated Helium probe without a browser
+        run: tests/stage0/verify.sh
