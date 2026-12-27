@@ -554,7 +554,7 @@ async function action(s: Session, m: Request0) {
     fail("outcome_unknown", s.events);
   }
 }
-async function handle(m: Request0) {
+async function handle(m: Request0): Promise<any> {
   if (m.op === "inventory") {
     const before = changes;
     const tabs = await chrome.tabs.query({});
@@ -579,6 +579,29 @@ async function handle(m: Request0) {
           );
         }),
     };
+  }
+  // Test only. Restart in the hold after the last detach, with only the guard left.
+  if (m.op === "restart") {
+    const before = changes;
+    const { safe } = await handle({ ...m, op: "inventory" });
+    const [tab, ...others] = await chrome.tabs.query({});
+    if (
+      !safe ||
+      before !== changes ||
+      others.length ||
+      tab?.id !== guardId ||
+      tab.windowId !== guardWindow ||
+      tab.url !== config.guards[alias] ||
+      tab.pendingUrl ||
+      !created.size ||
+      !retry() ||
+      leases.size ||
+      clearing.size ||
+      creating
+    )
+      fail("unsafe_restart");
+    chrome.runtime.reload();
+    return new Promise(() => {}); // The port closes in place of a reply.
   }
   if (m.op === "baseline") {
     const tabs = await chrome.tabs.query({});
