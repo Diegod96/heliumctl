@@ -4,6 +4,7 @@ import base64
 import math
 import secrets
 import subprocess as sp
+import tempfile
 import time
 from pathlib import Path
 
@@ -129,21 +130,97 @@ def background(env, client):
 
 
 def concurrent(env, client):
-    a, b = request(env, client), request(env, client)
-    runs = [env.site.new(client.alias) for _ in range(2)]
-    tabs = [
-        client.call("open", p, run=r, page="start")["tabId"]
-        for p, r in zip([a, b], runs)
-    ]
-    for n, proof in enumerate([a, b]):
-        ref = client.call("snapshot", proof)["ref"]
-        other = [b, a][n]
+    """Two proofs in one profile, sharing its native host and displayed alias."""
+    with tempfile.TemporaryDirectory(dir=env.root) as folder:
+        files = [Path(folder, name) for name in ("first", "second")]
+        for file in files:
+            file.touch(0o600)
+            file.write_text(request(env, client))
+
+        def send(n, op, **args):
+            return client.send(op, files[n].read_text(), **args)
+
+        def both(op, args=({}, {}), error=None):
+            # Send both before reading either reply.
+            sent = [send(n, op, **args[n]) for n in (0, 1)]
+            return [client.result(ticket, error) for ticket in sent]
+
+        def read(page):
+            shown = both("snapshot")
+            for n, text in enumerate(s["text"] for s in shown):
+                require(
+                    f"{runs[n]} {env.site.runs[runs[n]]}" in text
+                    and runs[1 - n] not in text
+                    and ("Receipt" in text) == (page == "receipt"),
+                    "cross-read",
+                )
+            return shown
+
+        runs = [env.site.new(client.alias) for _ in files]
+        before, counts = baseline(env), env.site.snapshot()
+        focus = ui(env, client, "focus")
+        client.events.clear()
+
+        tab = client.result(send(0, "open", run=runs[0], page="start"))["tabId"]
+        # The second session has no tab yet and tries to claim the first one's.
+        claim = send(1, "open", tab=tab, run=runs[1], page="start")
+        client.result(claim, "unowned")
+        opened = send(1, "open", run=runs[1], page="start")
+        client.result(send(0, "snapshot"))
+        tabs = [tab, client.result(opened)["tabId"]]
+
+        refs = [s["ref"] for s in read("start")]
+        require(
+            all(refs) and refs[0] != refs[1] and tabs[0] != tabs[1],
+            "shared tab or reference",
+        )
+        foreign = [{"tab": tabs[n], "ref": refs[n]} for n in (1, 0)]
         for op in ("snapshot", "capture", "close", "click"):
-            client.call(op, other, tab=tabs[n], ref=ref, error="unowned")
-        client.call("click", other, ref=ref, error="stale_ref")
-    for n, proof in enumerate([a, b]):
-        require(runs[n] in client.call("snapshot", proof)["text"], "cross-read")
-        client.call("close", proof)
+            both(op, foreign, "unowned")
+        both("click", [{"ref": refs[n]} for n in (1, 0)], "stale_ref")
+
+        clicked = both("click", [{"ref": ref} for ref in refs])
+        require(
+            all(c["exit"] == 0 and c["navigated"] for c in clicked),
+            "missing navigation",
+        )
+        read("receipt")
+        now = baseline(env)
+        own = [t for t in now[client.alias]["tabs"] if t["id"] in tabs]
+        for t in own:
+            now[client.alias]["tabs"].remove(t)
+        require(
+            len(own) == 2 and not any(t["active"] for t in own) and now == before,
+            "bystander changed",
+        )
+
+        closing, peer = send(0, "close"), send(1, "snapshot")
+        require(client.result(closing)["closed"] == tabs[0], "wrong close")
+        require(runs[1] in client.result(peer)["text"], "cross-read")
+        client.result(send(0, "close", tab=tabs[1]), "tab_closed")
+        require(client.result(send(1, "close"))["closed"] == tabs[1], "wrong close")
+        both("snapshot", error="tab_closed")
+
+        require(
+            baseline(env) == before and ui(env, client, "focus") == focus,
+            "bystander changed",
+        )
+        require(
+            env.site.snapshot() - counts
+            == {(run, page): 1 for run in runs for page in ("start", "receipt")},
+            "wrong effects",
+        )
+        # Clicks on different tabs may interleave. Each tab keeps its own order.
+        dispatches = [e for e in client.events if e["event"] == "dispatch"]
+        require(
+            len(dispatches) == 4
+            and all(
+                [e["type"] for e in dispatches if e["tabId"] == tab]
+                == ["mousePressed", "mouseReleased"]
+                for tab in tabs
+            ),
+            "wrong dispatch count or target",
+        )
     print(client.alias, "concurrent ownership trial passed")
 
 

@@ -1,0 +1,191 @@
+"""Run the live trial against the built worker, with a fake browser around it."""
+
+import json
+import shutil
+import socket
+import subprocess as sp
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import trials
+from fixture import Site
+from run import Client
+
+# Pages come from the real fixture. Fake time runs 100 times faster.
+BROWSER = r"""
+const [source, config] = JSON.parse(process.argv[1]);
+const on = (key) => ({ addListener: (fn) => (on[key] = fn) });
+const frame = (id) => ({ frame: { id: "main" + id } });
+let last = 1, input = Buffer.alloc(0);
+let tabs = [{ id: 1, active: true, windowId: 5, url: config.guards.A }];
+const get = async (id) => ({ ...tabs.find((t) => t.id === id) });
+async function load(tab, url) {
+  const html = await (await fetch(url)).text();
+  Object.assign(tab, { url, html, status: "complete" });
+}
+function reply(data) {
+  const body = Buffer.from(JSON.stringify(data)), size = Buffer.alloc(4);
+  size.writeUInt32LE(body.length);
+  process.stdout.write(Buffer.concat([size, body]));
+}
+async function sendCommand({ tabId }, method, { type }) {
+  const tab = tabs.find((t) => t.id === tabId);
+  if (type === "mouseReleased") {
+    await load(tab, tab.url.replace("start", "receipt"));
+    on.event({ tabId }, "Page.frameNavigated", { frame: {} });
+  }
+  const node = (role, name) => ({
+    role: { value: role }, name: { value: name }, backendDOMNodeId: 3,
+  });
+  const link = tab.html.includes("Continue") ? [node("link", "Continue")] : [];
+  return {
+    nodes: [node("StaticText", tab.html), ...link],
+    model: { content: [0, 0, 2, 0, 2, 2, 0, 2] },
+    frameTree: frame(tabId), frameId: "main" + tabId, backendNodeId: 3, data: "",
+  };
+}
+const url = "popup.html", sender = { id: "test", url };
+const now = () => performance.now() * 100;
+const chrome = {
+  action: { setBadgeText() {} },
+  storage: { local: { get: async () => ({}), set: async () => {} } },
+  windows: {
+    onFocusChanged: on(), onCreated: on(), onRemoved: on(),
+    get: async (id) => ({ id, type: "normal" }), getAll: async () => [{ id: 5 }],
+  },
+  tabs: {
+    onActivated: on(), onMoved: on(), onDetached: on(), onAttached: on(),
+    onReplaced: on(), onCreated: on(), onUpdated: on(), onRemoved: on("removed"),
+    get, query: async () => structuredClone(tabs),
+    async create({ url, active, windowId }) {
+      const tab = { id: ++last, active, windowId };
+      tabs.push(tab);
+      await load(tab, url);
+      return { ...tab };
+    },
+    async remove(tabId) {
+      tabs = tabs.filter((t) => t.id !== tabId);
+      on.removed(tabId);
+      on.detach({ tabId }, "target_closed");
+    },
+  },
+  debugger: {
+    onDetach: on("detach"), onEvent: on("event"),
+    attach: async () => {}, detach: async () => {}, sendCommand,
+  },
+  runtime: {
+    id: "test", getURL: () => url, onMessage: on("popup"),
+    connectNative: () => ({
+      onDisconnect: on(), onMessage: on("command"), postMessage: reply,
+    }),
+  },
+};
+process.stdin.on("data", (chunk) => {
+  input = Buffer.concat([input, chunk]);
+  while (input.length > 3 && input.length >= 4 + input.readUInt32LE()) {
+    const end = 4 + input.readUInt32LE(), m = JSON.parse(input.subarray(4, end));
+    input = input.subarray(end);
+    // Stands in for the click in the extension popup.
+    if (m.op !== "Allow") on.command(m);
+    else on.popup({ list: true }, sender, (all) => {
+      const { id } = all.find((s) => s.code === m.code);
+      on.popup({ id, decision: "Allow" }, sender, () => reply({ request: m.id, result: true }));
+    });
+  }
+});
+const pid = Buffer.alloc(4);
+pid.writeInt32LE(process.pid);
+process.stdout.write(pid);
+require("node:vm").runInNewContext(source, {
+  chrome, config, crypto, importScripts() {}, performance: { now },
+  setTimeout: (fn, ms) => setTimeout(fn, ms / 100),
+});
+"""
+
+
+class ConcurrentTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+        self.site = Site().__enter__()
+        self.addCleanup(self.site.__exit__)
+        self.overlaps, self.proofs = set(), {}
+        self.worker = (Path(__file__).parent / "dist/worker.js").read_text()
+
+    def ui(self, env, client, action, code="-"):
+        if action == "Allow":
+            client.call("Allow", code=code)
+        return "focus"
+
+    def record(self, client):
+        send, result, waiting = client.send, client.result, {}
+
+        def sending(op, *args, **kwargs):
+            self.overlaps.update((other, op) for other in waiting.values())
+            if op == "click":
+                files = [f for f in self.root.rglob("*") if f.is_file()]
+                self.proofs = {f.read_text(): f.stat().st_mode & 0o777 for f in files}
+            ticket = send(op, *args, **kwargs)
+            waiting[ticket] = op
+            return ticket
+
+        def receiving(ticket, error=None):
+            waiting.pop(ticket)
+            return result(ticket, error)
+
+        client.send, client.result = sending, receiving
+
+    def trial(self, old="", new="", bystander=lambda op: {"delay": 0}):
+        self.assertIn(old, self.worker)
+        site, sleep = self.site, time.sleep
+        config = {"origin": site.origin, "guards": {}, "host": "unused"}
+        config["guards"]["A"] = f"{site.origin}/{site.new('A')}/guard"
+        script = json.dumps([self.worker.replace(old, new), config])
+        ours, theirs = socket.socketpair()
+        self.addCleanup(ours.close)
+        with theirs:
+            node = sp.Popen(
+                ["node", "-e", BROWSER, script], stdin=theirs, stdout=theirs
+            )
+        self.addCleanup(node.wait)
+        self.addCleanup(node.kill)
+        client = Client(ours, node.pid, "test", site.origin)
+        self.record(client)
+        clients = {"A": client, "B": Mock(call=bystander)}
+        env = Mock(site=site, root=self.root, clients=clients)
+        with patch.object(trials, "ui", self.ui), patch.object(trials, "time") as clock:
+            clock.sleep = lambda seconds: sleep(seconds / 100)
+            trials.concurrent(env, client)
+
+    @patch("builtins.print", Mock())  # No live trial ran.
+    def test_two_proof_files_overlap_without_cross_effects(self):
+        self.trial()
+        self.assertEqual(list(self.proofs.values()), [0o600, 0o600])
+        self.assertEqual(list(self.root.iterdir()), [])
+        for pair in ("open snapshot", "click click", "close snapshot"):
+            self.assertIn(tuple(pair.split()), self.overlaps)
+
+    def test_broken_isolation_fails_the_trial(self):
+        owned = "m.tab !== undefined && m.tab !== s.tab"
+        for old, new, reason in (
+            (owned, owned + " && s.tab", "expected unowned, got None"),
+            (owned, owned + " && !s.tab", "expected unowned, got None"),
+            ("m.ref !== s.ref", "false", "expected stale_ref, got None"),
+            ("{ tabId: s.tab }, method", "{ tabId: 2 }, method", "cross-read"),
+            (
+                "sessions.get(m.proof)",
+                "[...sessions.values()].pop()",
+                "got invalid_target",
+            ),
+            ("if (!attached.size)", "if (true)", "got profile_reset"),
+        ):
+            with self.subTest(new), self.assertRaisesRegex(RuntimeError, reason):
+                self.trial(old, new)
+
+    def test_change_in_the_other_profile_fails_the_trial(self):
+        calls = iter(range(9))
+        with self.assertRaisesRegex(RuntimeError, "bystander changed"):
+            self.trial(bystander=lambda op: {"delay": 0, "tabs": next(calls)})
