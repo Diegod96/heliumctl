@@ -23,6 +23,7 @@ STOPS = {
     "hidden effect": "press detach stopped queue",
     "stale": "detach stale queue",
     "early refusal": "stale detach queue",
+    "attach at Stop": "press detach unknown queue attach",
     "queue outlived Stop": "detached press release detach queue",
     "leaked click": "press detach unknown ok queue",
 }
@@ -53,6 +54,9 @@ class Profile(run.Client):
     def dispatch(self, tab, *types):
         for kind in types or ("mousePressed", "mouseReleased"):
             self.inbox.append({"event": "dispatch", "tabId": tab, "type": kind})
+
+    def attach(self, tab):
+        self.inbox.append({"event": "attach", "tabId": tab})
 
     def detach(self, tab, reason="canceled_by_user", event="detach"):
         self.inbox.append({"event": event, "tabId": tab, "reason": reason})
@@ -94,6 +98,8 @@ class Profile(run.Client):
             self.tabs.append(len(self.tabs) + 1)
             s.update(tab=self.tabs[-1], run=args["run"], page=args["page"])
             self.load(s["run"], s["page"])
+            if self.fault != "no attach":
+                self.attach(1 if self.fault == "wrong attach" else s["tab"])
             if self.fault == "idle ended early" and self.alias == "A":
                 self.sessions[list(self.sessions)[1]]["state"] = "profile_stopped"
             self.reply(ticket, tabId=s["tab"])
@@ -149,6 +155,8 @@ class Profile(run.Client):
                     self.dispatch(2)
                     self.reply(ticket, exit=0)
                 return
+            elif step == "attach":
+                self.attach(2)
             elif step == "detach":
                 self.detach(2)
             elif step == "closed":
@@ -177,6 +185,8 @@ def ui(env, client, action, code="-"):
             client.late = code
         else:
             client.load(code, "controls")
+        if client.fault == "attach on reload":
+            client.attach(2)
         if client.fault == "tab":
             client.tabs.append(99)
     elif action == "Allow":
@@ -184,6 +194,8 @@ def ui(env, client, action, code="-"):
     elif client.fault != "ignored":
         everyone = client.sessions.values()
         client.stopping.extend(everyone if client.fault == "sibling" else chosen)
+        if client.fault == "attach after Stop":
+            client.attach(3)
 
 
 def approval(alias, n):
@@ -257,18 +269,22 @@ class StopTests(unittest.TestCase):
                 "late detach": "expected stale_ref, got profile_stopped",
                 "wrong reason": "target_closed",
                 "wrong event": "after .'error'",
-                "late dispatch": "wrong dispatch",
+                "late dispatch": "or wrong events",
                 "false success": "expected outcome_unknown, got None",
                 "hidden effect": "expected outcome_unknown, got profile_stopped",
                 "stale": "expected profile_stopped, got stale_ref",
                 "early refusal": "expected Detached.*got stale_ref",
-                "queue outlived Stop": "wrong dispatch",
+                "queue outlived Stop": "or wrong events",
                 "leaked click": "expected profile_stopped, got None",
                 "late reload": "unconfirmed manual navigation",
                 "idle": "expected profile_stopped, got unowned",
                 "profile": "expected None, got profile_stopped",
                 "tab": "unexpected tab change",
-                "dispatch during control": "dispatch after Stop",
+                "dispatch during control": "dispatch or attach after Stop",
+                "attach on reload": "dispatch or attach after Stop",
+                "attach at Stop": "or wrong events",
+                "no attach": "unconfirmed attach",
+                "wrong attach": "unconfirmed attach",
             },
         )
 
@@ -301,5 +317,7 @@ class StopTests(unittest.TestCase):
                 "sibling": "expected None, got session_stopped",
                 "ignored": "unconfirmed session Stop",
                 "dispatch during close": "wrong events",
+                "attach after Stop": "wrong events",
+                "no attach": "unconfirmed attach",
             },
         )

@@ -7,8 +7,8 @@ The driver supplies two native UI operations on the selected profile:
   selects the foreground marker tab again.
 Either must exit nonzero if its control is missing or ambiguous.
 
-The worker does not report attachments. After Stop these trials show refused
-commands and no dispatch, but cannot rule out a silent debugger reattachment.
+The worker must report "attach" before each debugger.attach call. A lease requires
+that event, and any later one fails the trial, even if the attach itself failed.
 """
 
 import secrets
@@ -43,7 +43,10 @@ def approve(env, client):
 
 def lease(env, client, proof, page="start"):
     run = env.site.new(client.alias)
+    before = len(client.events)
     tab = client.call("open", proof, run=run, page=page)["tabId"]
+    events = observed(client)[before:]
+    require(events == [("attach", tab, None)], f"unconfirmed attach: {events}")
     seen = client.call("snapshot", proof)
     require(run in seen["text"], "wrong page")
     return proof, run, tab, seen["ref"]
@@ -59,7 +62,8 @@ def eventually(check, reason):
 
 def observed(client):
     return [
-        (e["event"], e["tabId"], e.get("type") or e["reason"]) for e in client.events
+        (e["event"], e["tabId"], e.get("type") or e.get("reason"))
+        for e in client.events
     ]
 
 
@@ -140,7 +144,7 @@ def active_stop(env, client):
         state == "profile_stopped"
         and sent in range(2 * done, 2 * done + 3)
         and seen == (click_events(tab) * CLICKS)[:sent] + [stop],
-        f"unconfirmed native Stop or wrong dispatch: {state} {seen}",
+        f"unconfirmed native Stop or wrong events: {state} {seen}",
     )
 
     require(env.site.snapshot()[run, "controls"] == 1, "unexpected navigation")
@@ -155,7 +159,7 @@ def active_stop(env, client):
 
     # This reply ends the observation window, so check the target's events after it.
     require(client.call("baseline")["tabs"] == tabs, "unexpected tab change")
-    require(observed(client) == seen, "dispatch after Stop")
+    require(observed(client) == seen, "dispatch or attach after Stop")
     require(
         env.site.snapshot() - counts
         == {
