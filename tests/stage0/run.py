@@ -337,6 +337,10 @@ def main():
                 for _ in range(10):
                     for client in env.clients.values():
                         stop_trials.active_stop(env, client)
+            elif suite == "reset":
+                for _ in range(10):
+                    for client in env.clients.values():
+                        trials.last_detach(env, client, late_allow=True)
             elif suite == "lingering":
                 for stop_at in [1, 4] * 5:
                     for client in env.clients.values():
@@ -358,8 +362,6 @@ def main():
                     elif suite == "concurrent":
                         for _ in range(5):
                             trials.concurrent(env, client)
-                    elif suite == "reset":
-                        trials.last_detach(env, client)
         finally:
             env.cleanup()
 

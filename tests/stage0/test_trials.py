@@ -34,6 +34,7 @@ class Worker:
         return {
             "tabId": 7,
             "id": "",
+            "code": "1234abcd",
             "state": "pending",
             "delay": delay,
             "at": self.now,
@@ -42,6 +43,27 @@ class Worker:
 
 
 class CooldownTests(unittest.TestCase):
+    @patch("builtins.print", Mock())
+    def test_late_allow_is_staged_before_close_and_pressed_only_after_detach(self):
+        worker = Worker(6000)
+        client = Mock(alias="A", events=worker.events, responses=(), call=worker.call)
+        actions = []
+
+        def popup(env, target, action, code):
+            self.assertIs(target, client)
+            actions.append((action, code, len(worker.events)))
+
+        with (
+            patch.object(trials, "request"),
+            patch.object(trials, "time") as clock,
+            patch.object(trials, "ui", popup),
+        ):
+            clock.sleep = worker.sleep
+            trials.last_detach(Mock(), client, late_allow=True)
+        self.assertEqual(
+            actions, [("stage-allow", "1234abcd", 0), ("late-allow", "1234abcd", 1)]
+        )
+
     def reset(self, hold):
         worker = Worker(hold)
         client = Mock(alias="A", events=worker.events, responses=(), call=worker.call)

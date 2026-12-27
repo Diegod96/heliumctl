@@ -214,9 +214,12 @@ if op == "warning" {
   print(warning ? 1 : 0)
   exit(0)
 }
-require(["Allow", "Deny", "Stop", "native-stop", "reload"].contains(op), "unknown request")
-require(AXUIElementPerformAction(win, kAXRaiseAction as CFString) == .success, "raise failed")
-Thread.sleep(forTimeInterval: 0.25)
+let decision = ["stage-allow", "late-allow"].contains(op) ? "Allow" : op
+require(["Allow", "Deny", "Stop", "native-stop", "reload"].contains(decision), "unknown request")
+if op != "late-allow" {
+  require(AXUIElementPerformAction(win, kAXRaiseAction as CFString) == .success, "raise failed")
+  Thread.sleep(forTimeInterval: 0.25)
+}
 func key(_ key: CGKeyCode) {
   require(
     NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
@@ -262,17 +265,19 @@ if op == "native-stop" {
 }
 require(
   code.range(of: "^[0-9a-f]{8}$", options: .regularExpression) != nil, "unknown consent request")
-let native = tree(win)
-let pinned = buttons(native, "heliumctl test")
-if pinned.isEmpty {
-  press(unique(buttons(native, "Extensions"), "Extensions button unavailable"))
-  Thread.sleep(forTimeInterval: 0.4)
-  press(
-    unique(buttons(tree(win), "heliumctl test"), "missing extension action"))
-} else {
-  press(unique(pinned, "ambiguous extension action"))
+if op != "late-allow" {
+  let native = tree(win)
+  let pinned = buttons(native, "heliumctl test")
+  if pinned.isEmpty {
+    press(unique(buttons(native, "Extensions"), "Extensions button unavailable"))
+    Thread.sleep(forTimeInterval: 0.4)
+    press(
+      unique(buttons(tree(win), "heliumctl test"), "missing extension action"))
+  } else {
+    press(unique(pinned, "ambiguous extension action"))
+  }
+  Thread.sleep(forTimeInterval: 0.6)
 }
-Thread.sleep(forTimeInterval: 0.6)
 func verifiedPopups() -> [AXUIElement] {
   tree(win).filter {
     role($0) == "AXWebArea"
@@ -290,12 +295,12 @@ for _ in 0..<6 {
   row = parent as! AXUIElement
   if role(row) == "AXWebArea" { break }
   let nodes = tree(row)
-  if nodes.contains(where: { label($0).contains(origin) }) && !buttons(nodes, op).isEmpty {
+  if nodes.contains(where: { label($0).contains(origin) }) && !buttons(nodes, decision).isEmpty {
     require(
       nodes.filter {
         role($0) == "AXStaticText" && label($0).contains(where: { $0.contains(" • ") })
       }.count == 1, "ambiguous scope")
-    let button = unique(buttons(nodes, op), "ambiguous decision")
+    let button = unique(buttons(nodes, decision), "ambiguous decision")
     require(
       AXUIElementSetAttributeValue(button, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         == .success, "focus failed")
@@ -303,8 +308,17 @@ for _ in 0..<6 {
     require(
       verifiedPopups() == [popup] && attr(button, "AXFocused") as? Bool == true,
       "button not focused")
+    if op == "stage-allow" { exit(0) }
     key(49)
     Thread.sleep(forTimeInterval: 0.4)
+    if op == "late-allow" {
+      let updated = (attr(popup, "AXChildren") as? [AXUIElement] ?? []).flatMap { tree($0) }
+      require(
+        verifiedPopups() == [popup]
+          && updated.contains {
+            role($0) == "AXStaticText" && label($0).contains("No open sessions")
+          }, "late Allow was not visibly rejected")
+    }
     if verifiedPopups() == [popup] { key(53) }
     Thread.sleep(forTimeInterval: 0.2)
     exit(0)

@@ -281,12 +281,14 @@ def concurrent(env, client):
     print(client.alias, "concurrent ownership trial passed")
 
 
-def last_detach(env, client, stop_at=None):
+def last_detach(env, client, stop_at=None, *, late_allow=False):
     a, b = request(env, client), request(env, client)
     client.events.clear()
     tab = client.call("open", a, run=env.site.new(client.alias), page="start")["tabId"]
     pending = secrets.token_hex(32)
     grant = client.call("start", pending)
+    if late_allow:
+        ui(env, client, "stage-allow", grant["code"])
     waiting = client.send("wait", pending, requestId=grant["id"])
     require(
         client.call("status", pending)["state"] == "pending"
@@ -294,6 +296,9 @@ def last_detach(env, client, stop_at=None):
         "wait did not remain pending",
     )
     client.call("close", a)
+    if late_allow:
+        ui(env, client, "late-allow", grant["code"])
+        client.call("open", pending, error="profile_reset")
     client.result(waiting, error="profile_reset")
     client.call("open", b, error="profile_reset")
     detached = [e for e in client.events if e["event"] == "detach"]
