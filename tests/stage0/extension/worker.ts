@@ -330,6 +330,7 @@ async function openTestTab(
       await sleep(40);
     }
     await check(s);
+    tell({ event: "attach", tabId, at: performance.now() });
     const attach = chrome.debugger.attach({ tabId }, "1.3");
     attaching.set(tabId, attach);
     await attach.finally(() => attaching.delete(tabId));

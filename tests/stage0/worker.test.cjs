@@ -144,6 +144,19 @@ async function attachedFixture(clients = 1) {
   return { ...f, tab: tabs.get(9), window };
 }
 const page = { run: "A0123456789abcdef", page: "start" };
+test("record attach attempts and never reattach after Stop and navigation", async () => {
+  const { call, chrome, listeners, messages } = await attachedFixture();
+  assert.deepEqual(messages.filter((m) => m.event === "attach").map((m) => m.tabId), [9]);
+  let attempts = 0;
+  chrome.debugger.attach = async () => { attempts++; };
+  listeners.detach({ tabId: 9 }, "canceled_by_user");
+  listeners.updated(9, { status: "loading" });
+  listeners.updated(9, { status: "complete" });
+  await assert.rejects(call("open", 1, page), /profile_stopped/);
+  await assert.rejects(call("snapshot"), /profile_stopped/);
+  assert.equal(attempts, 0);
+  assert.deepEqual(messages.filter((m) => m.event).map((m) => m.event), ["attach", "detach"]);
+});
 // Answer the commands behind a snapshot and click. Returns the delivered input.
 function clickable(chrome, hitTest = () => {}) {
   const sent = [];
