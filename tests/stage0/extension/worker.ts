@@ -38,8 +38,11 @@ const removed = new Set<number>();
 const created = new Map<number, string>();
 let focusChanges = 0;
 let changes = 0;
-function disturbed() {
+function changed() {
   changes++;
+}
+function disturbed() {
+  changed();
   for (const s of leases.values()) invalidate(s);
 }
 chrome.tabs.onActivated.addListener(() => {
@@ -48,17 +51,13 @@ chrome.tabs.onActivated.addListener(() => {
 });
 chrome.tabs.onMoved.addListener(disturbed);
 chrome.tabs.onDetached.addListener(disturbed);
-chrome.windows.onCreated.addListener(() => {
-  changes++;
-});
-chrome.windows.onRemoved.addListener(() => {
-  changes++;
-});
+chrome.windows.onCreated.addListener(changed);
+chrome.windows.onRemoved.addListener(changed);
 chrome.windows.onFocusChanged.addListener(() => {
   focusChanges++;
 });
 chrome.tabs.onRemoved.addListener((id) => {
-  changes++;
+  changed();
   if (created.has(id)) removed.add(id);
 });
 const leases = new Map<number, Session>();
@@ -76,8 +75,8 @@ let port: chrome.runtime.Port;
 function fail(reason: string): never {
   throw new Error(reason);
 }
-function retry() {
-  return Math.max(0, Math.ceil(until - performance.now()));
+function retry(at = performance.now()) {
+  return Math.max(0, Math.ceil(until - at));
 }
 function tell(data: object) {
   try {
@@ -149,6 +148,8 @@ chrome.debugger.onDetach.addListener(({ tabId }, reason) => {
   tell({ event: "detach", reason, tabId, at: performance.now() });
   if (tabId !== undefined) {
     attached.delete(tabId);
+    attaching.delete(tabId); // Its response can arrive after this event.
+    mainFrames.delete(tabId);
     cleared(tabId);
   }
   if (reason !== "target_closed" || !s || !s.events.includes("closing"))
@@ -195,13 +196,14 @@ chrome.debugger.onEvent.addListener(({ tabId }, method, args: any) => {
 });
 const mainFrames = new Map<number, string>();
 chrome.tabs.onCreated.addListener((tab) => {
-  changes++;
+  changed();
   owner(tab.openerTabId)?.events.push("new_tab_opened");
 });
 chrome.tabs.onUpdated.addListener((id, info) => {
-  if (info.url) changes++;
+  if (info.status !== "loading" && !info.url) return;
+  changed();
   const s = owner(id);
-  if (s && (info.status === "loading" || info.url)) invalidate(s);
+  if (s) invalidate(s);
 });
 chrome.runtime.onMessage.addListener((m, sender, respond) => {
   if (
@@ -243,10 +245,7 @@ chrome.runtime.onMessage.addListener((m, sender, respond) => {
   else if (s && m.decision === "Stop") revoke(s, "session_stopped");
   respond(true);
 });
-async function check(
-  s: Session,
-  gen = s.generation,
-): Promise<chrome.tabs.Tab> {
+async function check(s: Session, gen = s.generation): Promise<void> {
   await settled(s, gen);
   if (s.tab === undefined) fail("unowned");
   if (s.windowId === undefined || !s.run) fail("unowned");
@@ -266,7 +265,6 @@ async function check(
     !tab.url?.startsWith(config.origin + "/" + s.run + "/")
   )
     fail("wrong_target");
-  return tab;
 }
 async function command(
   s: Session,
@@ -326,12 +324,13 @@ async function openTestTab(
       if ((await chrome.tabs.get(tabId)).status === "complete") break;
       await sleep(40);
     }
-    if ((await check(s)).active) fail("focus_changed");
+    await check(s);
     const attach = chrome.debugger.attach({ tabId }, "1.3");
     attaching.set(tabId, attach);
     await attach.finally(() => attaching.delete(tabId));
-    authorized(s); // If revoked, revoke() has queued the detach.
-    attached.add(tabId);
+    // If already revoked, revoke() has queued the detach.
+    if (leases.get(tabId) === s) attached.add(tabId);
+    authorized(s);
     await check(s);
     await command(s, "Page.enable");
     mainFrames.set(
@@ -554,13 +553,10 @@ async function initialize() {
   port.onMessage.addListener((m: Request0) => {
     handle(m).then(
       (result) => tell({ request: m.id, result }),
-      (err) =>
-        tell({
-          request: m.id,
-          error: err.message,
-          delay: retry(),
-          at: performance.now(),
-        }),
+      (err) => {
+        const at = performance.now();
+        tell({ request: m.id, error: err.message, delay: retry(at), at });
+      },
     );
   });
   tell({ alias, install, extension: chrome.runtime.id, origin: config.origin });

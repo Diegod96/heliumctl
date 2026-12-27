@@ -58,6 +58,7 @@ async function fixture() {
     config,
     crypto,
     performance: { now: () => now },
+    Date: { now: () => now },
     importScripts() {},
     setTimeout,
   });
@@ -124,7 +125,7 @@ async function attachedFixture(clients = 1) {
   tick(6000);
   const window = { id: 5, type: "normal" };
   const tabs = new Map();
-  chrome.windows.getLastFocused = chrome.windows.get = async () => window;
+  chrome.windows.get = async () => window;
   chrome.tabs.create = async ({ url }) => {
     const id = 9 + tabs.size;
     tabs.set(id, { id, active: false, status: "complete", windowId: 5, url });
@@ -320,17 +321,24 @@ test("closing the last tab resets others at once and holds from the detach", asy
   assert.equal(failed.at, at + 10);
   assert.equal(failed.at + failed.delay, at + 6000);
 });
-test("an attach that lands after a reset is detached before a new hold", async () => {
-  const { chrome, call, decide, listeners, tick } = await attachedFixture();
-  decide((await call("start", 2)).id, "Allow");
+// Client 1 has tab 9 attached while the attach of client 2's tab 10 is pending.
+async function attachingFixture() {
+  const f = await attachedFixture();
+  f.decide((await f.call("start", 2)).id, "Allow");
   const attach = deferred(),
-    detach = deferred(),
     started = deferred();
-  const detached = [];
-  chrome.debugger.attach = () => (started.resolve(), attach.promise);
-  chrome.debugger.detach = ({ tabId }) => (detached.push(tabId), detach.promise);
-  const open = assert.rejects(call("open", 2, page), /profile_stopped/);
+  f.chrome.debugger.attach = () => (started.resolve(), attach.promise);
+  const open = f.call("open", 2, page);
+  open.catch(() => {});
   await started.promise;
+  return { ...f, attach, open };
+}
+test("an attach that lands after a reset is detached before a new hold", async () => {
+  const { chrome, call, listeners, tick, attach, open } =
+    await attachingFixture();
+  const detach = deferred();
+  const detached = [];
+  chrome.debugger.detach = ({ tabId }) => (detached.push(tabId), detach.promise);
   listeners.detach({ tabId: 9 }, "canceled_by_user");
   tick(6000);
   await assert.rejects(call("start", 3), /profile_cooling_down/);
@@ -340,12 +348,40 @@ test("an attach that lands after a reset is detached before a new hold", async (
   tick(6000);
   await assert.rejects(call("start", 3), /profile_cooling_down/);
   detach.resolve();
-  await open;
+  await assert.rejects(open, /profile_stopped/);
   await pause(0);
   tick(5999);
   await assert.rejects(call("start", 3), /profile_cooling_down/);
   tick(1);
   assert.equal((await call("start", 3)).exit, 3);
+});
+test("a native Stop during an attach allows new grants after the hold", async () => {
+  for (const order of [
+    [9, 10],
+    [10, 9],
+  ]) {
+    const { chrome, call, listeners, tick, attach, open } =
+      await attachingFixture();
+    chrome.debugger.detach = async () => {
+      throw new Error("not attached");
+    };
+    for (const tabId of order) listeners.detach({ tabId }, "canceled_by_user");
+    attach.resolve();
+    await assert.rejects(open, /profile_stopped/);
+    await pause(0);
+    tick(6000);
+    assert.equal((await call("start", 3)).exit, 3);
+  }
+});
+test("an attach that lands after its session expires is detached", async () => {
+  const { chrome, attach, open, tick } = await attachingFixture();
+  const detached = [];
+  chrome.debugger.detach = async ({ tabId }) => detached.push(tabId);
+  tick(300000);
+  attach.resolve();
+  await assert.rejects(open, /expired/);
+  await pause(0);
+  assert.deepEqual(detached, [10]);
 });
 test("a rejected detach stops the profile until the browser confirms it", async () => {
   const { chrome, call, listeners, tick } = await attachedFixture(2);
@@ -362,10 +398,16 @@ test("a rejected detach stops the profile until the browser confirms it", async 
   assert.equal((await call("start", 3)).exit, 3);
 });
 test("reject cleanup when tabs or windows change during the inventory", async () => {
-  for (const event of ["created", "removed", "updated", "windowCreated"]) {
+  for (const [event, info] of [
+    ["created"],
+    ["removed"],
+    ["updated", { status: "loading" }],
+    ["updated", { url: "https://example.org/" }],
+    ["windowCreated"],
+  ]) {
     const { chrome, call, listeners } = await attachedFixture();
     chrome.windows.getAll = async () => {
-      listeners[event]({ id: 2 }, { url: "https://example.org/" });
+      listeners[event]({ id: 2 }, info);
       return [{ id: 5 }];
     };
     assert.equal((await call("inventory")).safe, false, event);
