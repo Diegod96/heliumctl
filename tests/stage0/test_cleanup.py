@@ -1,4 +1,6 @@
+import os
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 from run import Environment
@@ -27,6 +29,13 @@ class CleanupTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "unconfirmed launch"):
             env.cleanup()
         env.pid = 42
+        env.root.parent = Path("/private/tmp")
+        env.root.name = "hctl-test"
+        env.root.is_symlink.return_value = False
+        env.original = Mock(st_dev=1, st_ino=2, st_uid=os.getuid(), st_mode=0o700)
+        env.root.lstat.return_value = Mock(
+            st_dev=1, st_ino=3, st_uid=os.getuid(), st_mode=0o700
+        )
         with self.assertRaisesRegex(RuntimeError, "unexpected test root"):
             env.cleanup()
         kill.assert_not_called()
