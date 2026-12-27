@@ -39,7 +39,7 @@ const attached = new Set<number>();
 const attaching = new Map<number, Promise<void>>();
 const removed = new Set<number>();
 const created = new Map<number, string>();
-let focusChanges = 0;
+const focusTrace: string[] = [];
 let changes = 0;
 // Recent page requests for a tab, each bound to the events of the action that made it.
 type Ask = { s: Session; events: string[]; at: number; floor: number; matched?: boolean };
@@ -55,8 +55,8 @@ function disturbed() {
   changed();
   for (const s of leases.values()) invalidate(s);
 }
-chrome.tabs.onActivated.addListener(() => {
-  focusChanges++;
+chrome.tabs.onActivated.addListener(({ tabId }) => {
+  focusTrace.push("tab:" + tabId);
   disturbed();
 });
 chrome.tabs.onMoved.addListener(disturbed);
@@ -65,8 +65,8 @@ chrome.tabs.onAttached.addListener(changed);
 chrome.tabs.onReplaced.addListener((_, oldId) => invalidateTab(oldId));
 chrome.windows.onCreated.addListener(changed);
 chrome.windows.onRemoved.addListener(changed);
-chrome.windows.onFocusChanged.addListener(() => {
-  focusChanges++;
+chrome.windows.onFocusChanged.addListener((windowId) => {
+  focusTrace.push("window:" + windowId);
 });
 chrome.tabs.onRemoved.addListener((id) => {
   invalidateTab(id);
@@ -583,7 +583,8 @@ async function handle(m: Request0) {
   if (m.op === "baseline") {
     const tabs = await chrome.tabs.query({});
     return {
-      focusChanges,
+      focusChanges: focusTrace.length,
+      focusTrace,
       tabs: tabs.map(({ id, active, windowId }) => ({ id, active, windowId })),
       windows: (await chrome.windows.getAll()).map(
         ({ id, state, focused }) => ({ id, state, focused }),

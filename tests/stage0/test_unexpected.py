@@ -23,16 +23,33 @@ class UnexpectedTests(unittest.TestCase):
         env = Mock()
         env.site.new.return_value = "run"
         effects = Counter({("run", page): 1})
-        after = {"A": {"focusChanges": 0, "tabs": [{"id": 1}, {"id": 2}]}}
+        after = {
+            "A": {
+                "focusChanges": 0,
+                "focusTrace": [],
+                "tabs": [
+                    {"id": 1, "active": True, "windowId": 5},
+                    {"id": 2, "active": False, "windowId": 5},
+                ],
+                "windows": [{"id": 5, "state": "normal", "focused": True}],
+            }
+        }
         before = deepcopy(after)
+        final = deepcopy(after)
         after["A"]["focusChanges"] += focus
         if stranger:
             after["A"]["tabs"].append({"id": 90})
         actions = [{"tabId": 2}, {"text": "run", "ref": "@e1"}]
         if page == "popup":
             effects["run", "child"] = 1
-            after["A"]["tabs"].append({"id": 3})
-            actions.extend([{"safe": True}, {"safe": True}])
+            after["A"]["tabs"].append({"id": 3, "active": True, "windowId": 6})
+            after["A"]["windows"][0]["focused"] = False
+            after["A"]["windows"].append({"id": 6, "state": "normal", "focused": True})
+            after["A"]["focusTrace"] = ["tab:3", "window:6"]
+            after["A"]["focusChanges"] += 2
+            final["A"]["focusTrace"] = ["tab:3", "window:6", "window:5"]
+            final["A"]["focusChanges"] = 3
+            actions.extend([{}, {"safe": True}, {"safe": True}])
         else:
             actions.append({})
 
@@ -70,7 +87,7 @@ class UnexpectedTests(unittest.TestCase):
         client.receive_reply.side_effect = reply
         with (
             patch.object(trials, "request", return_value="proof"),
-            patch.object(trials, "baseline", side_effect=[before, after, before]),
+            patch.object(trials, "baseline", side_effect=[before, after, final]),
         ):
             trials.unexpected(env, client, page)
         client.send.assert_called_once_with("click", "proof", ref="@e1")
@@ -101,6 +118,8 @@ class UnexpectedTests(unittest.TestCase):
     def test_rejects_unexplained_focus_or_tab_changes(self):
         with self.assertRaisesRegex(RuntimeError, "unexplained"):
             self.observe("alert", focus=99)
+        with self.assertRaisesRegex(RuntimeError, "unexplained"):
+            self.observe("popup", focus=1)
         with self.assertRaisesRegex(RuntimeError, "unexplained"):
             self.observe("alert", stranger=True)
 

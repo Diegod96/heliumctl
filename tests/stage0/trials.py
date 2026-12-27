@@ -351,6 +351,50 @@ def last_detach(env, client, stop_at=None, *, late_allow=False):
 UNEXPECTED = ("blank", "popup", "alert", "confirm", "prompt", "beforeunload")
 
 
+def check_child_focus(page, child, before, during, final):
+    """Only a new child may take focus, then return it to the guard."""
+    (parent,) = before["windows"]
+    (guard,) = (t for t in before["tabs"] if t["active"])
+    (opened,) = (t for t in during["tabs"] if t["id"] == child)
+    require(parent["focused"] and opened["active"], "unexpected child focus")
+    remaining = [t for t in during["tabs"] if t["id"] != child]
+    if page == "blank":
+        start = [f"tab:{child}"]
+        end = [f"tab:{guard['id']}"]
+        require(
+            opened["windowId"] == parent["id"]
+            and during["windows"] == before["windows"]
+            and remaining == [dict(t, active=False) for t in before["tabs"]],
+            "unexpected tab placement",
+        )
+    else:
+        window = opened["windowId"]
+        start = [f"tab:{child}", f"window:{window}"]
+        end = [f"window:{parent['id']}"]
+        require(
+            window != parent["id"]
+            and remaining == before["tabs"]
+            and len(during["windows"]) == 2
+            and dict(parent, focused=False) in during["windows"]
+            and {"id": window, "state": "normal", "focused": True} in during["windows"],
+            "unexpected popup placement",
+        )
+    trace = before["focusTrace"]
+    require(
+        during["focusChanges"] == len(trace) + len(start)
+        and during["focusTrace"][: len(trace)] == trace
+        and sorted(during["focusTrace"][len(trace) :]) == sorted(start)
+        and final
+        == dict(
+            before,
+            focusChanges=len(trace) + len(start) + len(end),
+            focusTrace=during["focusTrace"] + end,
+        ),
+        "unexplained focus or tab change",
+    )
+    print("page-requested focus and return", final["focusTrace"][len(trace) :])
+
+
 def unexpected(env, client, page):
     require(page in UNEXPECTED, "unknown test page")
     proof = request(env, client)
@@ -369,6 +413,10 @@ def unexpected(env, client, page):
         response = client.receive_reply(client.send("close", proof))
     after = baseline(env)
     if page in ("blank", "popup"):
+        # A proof for the opener cannot be used to borrow or read the child.
+        created = [e["tabId"] for e in client.events if e["event"] == "tab_created"]
+        if len(created) == 1:
+            client.call("snapshot", proof, tab=created[0], error="unowned")
         # Wait for the temporary fixture to finish itself. Do not operate on the child.
         for _ in range(80):
             if client.call("inventory")["safe"]:
@@ -381,7 +429,10 @@ def unexpected(env, client, page):
     events = list(client.events)
     names = [e["event"] for e in events]
     print(client.alias, page, names, response.get("error", "acknowledged"))
-    print("focus and tabs", [state[client.alias] for state in (before, after, final)])
+    print(
+        "focus trace",
+        final[client.alias]["focusTrace"][before[client.alias]["focusChanges"] :],
+    )
     require(
         all(
             before[k] == state[k]
@@ -455,10 +506,25 @@ def unexpected(env, client, page):
             )
     target = before[client.alias]
     observed = after[client.alias]
-    remaining = [t for t in observed["tabs"] if t["id"] != child]
-    require(
-        {**observed, "tabs": remaining} == target and final[client.alias] == target,
-        "unexplained focus or tab change",
-    )
+    if child is not None:
+        check_child_focus(page, child, target, observed, final[client.alias])
+    elif page == "beforeunload":
+        # Helium selects the tab presenting its modal confirmation.
+        (window,) = target["windows"]
+        expected_state = dict(
+            target,
+            tabs=[dict(t, active=t["id"] == tab) for t in target["tabs"]],
+            windows=[dict(window, focused=False)],
+            focusChanges=target["focusChanges"] + 1,
+            focusTrace=target["focusTrace"] + [f"tab:{tab}"],
+        )
+        require(
+            observed == expected_state == final[client.alias],
+            "unexpected beforeunload focus",
+        )
+    else:
+        require(
+            observed == target == final[client.alias], "unexplained focus or tab change"
+        )
     require(env.site.snapshot() - counts == effects, "wrong fixture effects")
     print(client.alias, page, "unexpected UI trial passed")
