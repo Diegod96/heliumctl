@@ -29,6 +29,10 @@ type Session = {
   node?: number;
   generation: number;
   events: string[];
+  dialog?: string;
+  closing?: boolean;
+  opening: number; // When this session last tried to open a tab.
+  requests: number[]; // When its page asked for a tab not yet matched to one.
   queue: Promise<unknown>;
 };
 const sessions = new Map<string, Session>();
@@ -38,6 +42,7 @@ const removed = new Set<number>();
 const created = new Map<number, string>();
 let focusChanges = 0;
 let changes = 0;
+let unclaimed = -Infinity; // When a tab no session has claimed last appeared.
 function changed() {
   changes++;
 }
@@ -74,8 +79,8 @@ const clearing = new Set<number>();
 let classifying = 0;
 let reference = 0;
 let port: chrome.runtime.Port;
-function fail(reason: string): never {
-  throw new Error(reason);
+function fail(reason: string, events?: string[]): never {
+  throw Object.assign(new Error(reason), { events });
 }
 function retry(at = performance.now()) {
   return Math.max(0, Math.ceil(until - at));
@@ -86,6 +91,11 @@ function tell(data: object) {
   } catch {
     /* loss revokes all */
   }
+}
+// Report at once. The response to the command that caused it can be blocked.
+function note(s: Session, event: string, detail: object = {}) {
+  s.events.push(event);
+  tell({ event, tabId: s.tab, at: performance.now(), ...detail });
 }
 function refresh() {
   const n = [...sessions.values()].filter((s) => s.state === "pending").length;
@@ -145,7 +155,8 @@ function expire(s: Session) {
 function authorized(s: Session, gen?: number) {
   expire(s);
   if (s.state !== "active") fail(s.state);
-  if (gen !== undefined && gen !== s.generation) fail("stale_ref");
+  if (gen !== undefined && gen !== s.generation)
+    fail(s.dialog ? "dialog_open" : "stale_ref");
   if (s.tab !== undefined && leases.get(s.tab) !== s) fail("unowned");
 }
 function owner(tabId: number | undefined) {
@@ -159,7 +170,7 @@ chrome.debugger.onDetach.addListener(({ tabId }, reason) => {
     attaching.delete(tabId); // Its response can arrive after this event.
     cleared(tabId);
   }
-  if (reason !== "target_closed" || !s || !s.events.includes("closing"))
+  if (reason !== "target_closed" || !s || !s.closing)
     reset("profile_stopped");
   else void classify(tabId!, s);
 });
@@ -167,17 +178,20 @@ chrome.debugger.onDetach.addListener(({ tabId }, reason) => {
 async function classify(tabId: number, s: Session) {
   classifying++;
   if (!attached.size) reset("profile_reset", s);
-  let gone = false;
-  try {
-    for (let n = 0; n < 50 && !gone; n++) {
-      gone =
+  let late = false;
+  const confirm = async () => {
+    while (!late) {
+      if (
         removed.has(tabId) &&
-        !(await chrome.tabs.query({})).some((t) => t.id === tabId);
-      if (!gone) await sleep(20);
+        !(await chrome.tabs.query({})).some((t) => t.id === tabId)
+      )
+        return true;
+      await sleep(20);
     }
-  } catch {
-    /* unconfirmed */
-  }
+    return false;
+  };
+  const limit = sleep(1000).then(() => !(late = true));
+  const gone = await Promise.race([confirm(), limit]).catch(() => false);
   if (gone) revoke(s, "tab_closed");
   else reset("profile_stopped");
   classifying--;
@@ -197,15 +211,48 @@ chrome.debugger.onEvent.addListener(({ tabId }, method, args: any) => {
     invalidate(s);
     s.events.push(method);
   }
-  if (method === "Page.javascriptDialogOpening") s.events.push("dialog_open");
-  if (method === "Page.javascriptDialogClosed")
-    s.events = s.events.filter((e) => e !== "dialog_open");
+  if (method === "Page.javascriptDialogOpening") {
+    s.dialog = args.type;
+    invalidate(s);
+    note(s, "dialog_open", { type: args.type });
+  }
+  if (method === "Page.javascriptDialogClosed") {
+    if (s.dialog === "beforeunload" && !args.result) s.closing = false;
+    delete s.dialog;
+    note(s, "dialog_closed", { accepted: args.result });
+  }
+  if (method === "Page.windowOpen") {
+    const at = (s.opening = performance.now());
+    s.requests = [...s.requests.filter((r) => at - r < 1000), at];
+    note(s, "window_open_requested");
+    claimTab();
+  }
 });
 const mainFrames = new Map<number, string>();
 chrome.tabs.onCreated.addListener((tab) => {
   changed();
-  owner(tab.openerTabId)?.events.push("new_tab_opened");
+  const { id, openerTabId } = tab;
+  tell({ event: "tab_created", tabId: id, openerTabId, at: performance.now() });
+  unclaimed = performance.now();
+  claimTab();
 });
+// Chromium names the active tab as opener, or none, when a background tab opens one.
+// Match a request and a new tab within a second unless another session could explain it.
+function claimTab() {
+  for (const s of leases.values()) {
+    const n = s.requests.findIndex(
+      (at) =>
+        Math.abs(unclaimed - at) < 1000 &&
+        ![...sessions.values()].some(
+          (o) => o !== s && o.opening > Math.min(at, unclaimed) - 1000,
+        ),
+    );
+    if (n < 0) continue;
+    s.requests.splice(n, 1);
+    unclaimed = -Infinity;
+    return note(s, "new_tab_opened");
+  }
+}
 chrome.tabs.onUpdated.addListener((id, info) => {
   if (info.status !== "loading" && !info.url) return;
   invalidateTab(id);
@@ -271,6 +318,21 @@ async function check(s: Session, gen = s.generation): Promise<void> {
   )
     fail("wrong_target");
 }
+// A dialog withholds responses until a person answers it. Never wait for that.
+function bounded<T>(s: Session, work: Promise<T>): Promise<T> {
+  let timer = 0;
+  let poll = 0;
+  const stop = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("timed_out")), 5000);
+    poll = setInterval(() => {
+      if (s.dialog) reject(new Error("dialog_open"));
+    }, 20);
+  });
+  return Promise.race([work, stop]).finally(() => {
+    clearTimeout(timer);
+    clearInterval(poll);
+  });
+}
 async function command(
   s: Session,
   method: string,
@@ -278,11 +340,11 @@ async function command(
 ): Promise<any> {
   if (classifying) await settled(s);
   authorized(s);
+  if (s.dialog) fail("dialog_open");
   if (s.tab === undefined) fail("unowned");
-  const result = await chrome.debugger.sendCommand(
-    { tabId: s.tab },
-    method,
-    params,
+  const result = await bounded(
+    s,
+    chrome.debugger.sendCommand({ tabId: s.tab }, method, params),
   );
   authorized(s);
   return result;
@@ -312,11 +374,17 @@ async function openTestTab(
   if (w.type !== "normal" || w.incognito) fail("wrong_window");
   authorized(s);
   if (classifying) return openTestTab(s, m);
-  const tab = await chrome.tabs.create({
-    active: false,
-    windowId: w.id,
-    url: config.origin + "/" + m.run + "/" + m.page,
-  });
+  s.opening = Infinity;
+  const tab = await chrome.tabs
+    .create({
+      active: false,
+      windowId: w.id,
+      url: config.origin + "/" + m.run + "/" + m.page,
+    })
+    .finally(() => {
+      s.opening = performance.now();
+      unclaimed = -Infinity;
+    });
   authorized(s);
   const tabId = tab.id!;
   s.tab = tabId;
@@ -354,7 +422,7 @@ async function action(s: Session, m: Request0) {
   s.idle = Date.now() + 300000;
   if (m.tab !== undefined && m.tab !== s.tab) fail("unowned");
   if (m.op === "open") return openTestTab(s, m);
-  if (s.events.includes("dialog_open")) fail("dialog_open");
+  if (s.closing) fail("closing"); // Accepted by a person, removal not yet seen.
   const gen = s.generation;
   await check(s, gen);
   authorized(s, gen);
@@ -384,15 +452,19 @@ async function action(s: Session, m: Request0) {
   }
   if (m.op === "close") {
     const id = s.tab!;
-    s.events.push("closing");
-    await chrome.tabs.remove(id).catch(() => reset("profile_stopped"));
-    for (let n = 0; (n < 50 || classifying) && leases.has(id); n++) {
-      if (s.events.includes("dialog_open")) fail("dialog_open");
-      await sleep(20);
-    }
+    s.events = [];
+    s.closing = true;
+    // Not awaited. Chromium answers only once the tab is destroyed.
+    chrome.tabs.remove(id).catch(() => reset("profile_stopped"));
+    let late = false;
+    const timer = setTimeout(() => (late = true), 5000);
+    const held = () => attached.has(id) && s.events.includes("dialog_open");
+    while (!late && leases.has(id) && !held()) await sleep(20);
+    clearTimeout(timer);
+    if (held()) fail("dialog_open", s.events);
     if (leases.has(id)) reset("profile_stopped");
-    if (s.state !== "tab_closed") fail("outcome_unknown");
-    return { closed: id };
+    if (s.state !== "tab_closed") fail("outcome_unknown", s.events);
+    return { closed: id, events: s.events };
   }
   if (m.op !== "click") fail("unsupported");
   if (!m.ref || m.ref !== s.ref || !s.node) fail("stale_ref");
@@ -411,6 +483,7 @@ async function action(s: Session, m: Request0) {
   s.events = [];
   const started = performance.now();
   let sent = false;
+  let effect = "unknown";
   try {
     for (const type of ["mousePressed", "mouseReleased"]) {
       do {
@@ -434,23 +507,27 @@ async function action(s: Session, m: Request0) {
       tell({ event: "dispatch", tabId: s.tab, type, at: performance.now() });
       await ack;
     }
+    effect = "confirmed"; // The input only, never what the page did with it.
     await sleep(500);
+    for (let n = 0; n < 25 && s.requests.some((at) => at >= started); n++)
+      await sleep(20);
     authorized(s);
-    if (s.events.includes("dialog_open")) return { event: "dialog_open" };
-    await check(s);
-    return {
-      exit: 0,
-      navigated: s.events.some((v) => v.startsWith("Page.")),
-      events: s.events,
-      ms: performance.now() - started,
-    };
-  } catch (e) {
-    if (sent) {
-      invalidate(s);
-      fail("outcome_unknown");
+    if (!s.events.includes("dialog_open")) {
+      await check(s);
+      return {
+        exit: 0,
+        navigated: s.events.some((v) => v.startsWith("Page.")),
+        events: s.events,
+        ms: performance.now() - started,
+      };
     }
-    throw e;
+  } catch (e) {
+    if (!sent) throw e;
+    invalidate(s);
+    if (s.state !== "active" || !s.events.includes("dialog_open"))
+      fail("outcome_unknown", s.events);
   }
+  return { event: "dialog_open", effect, events: s.events };
 }
 async function handle(m: Request0) {
   if (m.op === "inventory") {
@@ -503,6 +580,8 @@ async function handle(m: Request0) {
       idle: Infinity,
       generation: 0,
       events: [],
+      opening: -Infinity,
+      requests: [],
       queue: Promise.resolve(),
     });
     refresh();
@@ -535,6 +614,7 @@ async function handle(m: Request0) {
     return { stopped: true };
   }
   authorized(s);
+  if (s.dialog) fail("dialog_open"); // Never queue behind it. Opening one drops the queue.
   const gen = s.generation;
   const next = s.queue.then(() => {
     authorized(s, gen);
@@ -570,7 +650,8 @@ async function initialize() {
       (result) => tell({ request: m.id, result }),
       (err) => {
         const at = performance.now();
-        tell({ request: m.id, error: err.message, delay: retry(at), at, until });
+        const { message: error, events } = err;
+        tell({ request: m.id, error, events, delay: retry(at), at, until });
       },
     );
   });

@@ -55,6 +55,7 @@ async function fixture() {
     },
   };
   let now = 0;
+  const clock = { rate: 1 };
   const ctx = vm.createContext({
     chrome,
     config,
@@ -62,7 +63,10 @@ async function fixture() {
     performance: { now: () => now },
     Date: { now: () => now },
     importScripts() {},
-    setTimeout,
+    setTimeout: (fn, ms) => setTimeout(fn, ms / clock.rate),
+    setInterval,
+    clearTimeout,
+    clearInterval,
   });
   vm.runInContext(fs.readFileSync("dist/worker.js", "utf8"), ctx);
   await new Promise(setImmediate);
@@ -72,7 +76,7 @@ async function fixture() {
     listeners.popup({ id, decision }, sender, () => {});
   }
   const tick = (ms) => (now += ms);
-  return { chrome, call, decide, listeners, messages, tick };
+  return { chrome, call, clock, decide, listeners, messages, tick };
 }
 test("only the extension popup can resolve a pending request", async () => {
   const { call, tick, decide } = await fixture();
@@ -359,9 +363,10 @@ test("an unconfirmed close stops every client", async () => {
     ({ removed }) => removed(9),
     () => Promise.reject(new Error("remove failed")),
   ]) {
-    const { chrome, call, listeners } = await attachedFixture(2);
+    const { chrome, call, clock, listeners } = await attachedFixture(2);
     const sent = clickable(chrome);
     const { ref } = await call("snapshot", 2);
+    clock.rate = 20;
     chrome.tabs.remove = async () => remove(listeners);
     await assert.rejects(call("close"), /outcome_unknown/);
     await assert.rejects(call("click", 2, { ref }), /profile_stopped/);
@@ -480,5 +485,294 @@ test("reject cleanup when tabs or windows change during the inventory", async ()
       return [{ id: 5 }];
     };
     assert.equal((await call("inventory")).safe, false, event);
+  }
+});
+// Tab 9 ready to click, with its page events and a hook on each input delivery.
+async function dialogFixture(clients = 1) {
+  const f = await attachedFixture(clients);
+  const sent = clickable(f.chrome);
+  const methods = [];
+  const send = f.chrome.debugger.sendCommand;
+  const hook = { input: () => {} };
+  f.chrome.debugger.sendCommand = async (target, method, params) => {
+    methods.push(method);
+    const result = await send(target, method, params);
+    if (method === "Input.dispatchMouseEvent") await hook.input(params.type);
+    return result;
+  };
+  const emit = (name, args = {}, tabId = 9) =>
+    f.listeners.event({ tabId }, "Page." + name, args);
+  const { ref } = await f.call("snapshot");
+  f.tick(1);
+  const click = () => f.call("click", 1, { ref });
+  // Results come from another realm, so compare plain copies.
+  const plain = async (work) => JSON.parse(JSON.stringify(await work));
+  return { ...f, sent, methods, hook, emit, click, plain };
+}
+test("a dialog is reported while the input acknowledgment is still blocked", async () => {
+  for (const blocked of ["mousePressed", "mouseReleased"])
+    for (const type of ["alert", "confirm", "prompt"]) {
+      const { call, click, emit, hook, messages, methods, plain, sent } =
+        await dialogFixture();
+      const ack = deferred();
+      hook.input = (input) => {
+        if (input !== blocked) return;
+        emit("javascriptDialogOpening", { type });
+        return ack.promise;
+      };
+      const first = click();
+      const queued = assert.rejects(click(), /dialog_open/);
+      assert.deepEqual(await plain(first), {
+        event: "dialog_open",
+        effect: "unknown",
+        events: ["dialog_open"],
+      });
+      await queued;
+      const seen = messages.filter((m) => m.event === "dialog_open");
+      assert.deepEqual([seen.length, seen[0].tabId, seen[0].type], [1, 9, type]);
+      for (const op of ["snapshot", "capture", "close"])
+        await assert.rejects(call(op), /dialog_open/);
+      const delivered = sent.length;
+      emit("javascriptDialogClosed", { result: true });
+      ack.resolve();
+      await pause(30);
+      await assert.rejects(click(), /stale_ref/);
+      assert.equal(sent.length, delivered);
+      assert.equal(delivered, blocked === "mousePressed" ? 1 : 2);
+      assert.ok(!methods.includes("Page.handleJavaScriptDialog"));
+      assert.ok((await call("snapshot")).ref);
+    }
+});
+test("a dialog that closes itself is still reported with an acknowledged click", async () => {
+  const { click, emit, hook, plain } = await dialogFixture();
+  hook.input = (input) => {
+    if (input !== "mouseReleased") return;
+    emit("javascriptDialogOpening", { type: "confirm" });
+    emit("javascriptDialogClosed", { result: false });
+  };
+  assert.deepEqual(await plain(click()), {
+    event: "dialog_open",
+    effect: "confirmed",
+    events: ["dialog_open", "dialog_closed"],
+  });
+});
+test("a dialog during a read ends the read without any input", async () => {
+  const { chrome, call, emit, sent } = await dialogFixture();
+  chrome.debugger.sendCommand = () => {
+    emit("javascriptDialogOpening", { type: "alert" });
+    return new Promise(() => {});
+  };
+  await assert.rejects(call("snapshot"), /dialog_open/);
+  assert.equal(sent.length, 0);
+});
+test("a Stop while a dialog blocks the click reports the event but no success", async () => {
+  const { click, emit, hook, listeners } = await dialogFixture();
+  hook.input = () => {
+    emit("javascriptDialogOpening", { type: "alert" });
+    listeners.detach({ tabId: 9 }, "canceled_by_user");
+    throw new Error("detached");
+  };
+  await assert.rejects(click(), ({ message, events }) => {
+    assert.equal(message, "outcome_unknown");
+    assert.deepEqual([...events], ["dialog_open"]);
+    return true;
+  });
+});
+test("beforeunload holds a close until a person decides, without a second close", async () => {
+  for (const leave of [false, true]) {
+    const { chrome, call, emit, listeners, methods } = await dialogFixture();
+    let removals = 0;
+    const gone = () => {
+      listeners.detach({ tabId: 9 }, "target_closed");
+      listeners.removed(9);
+    };
+    chrome.tabs.remove = () => {
+      if (++removals === 1) emit("javascriptDialogOpening", { type: "beforeunload" });
+      else gone();
+      return removals === 1 ? new Promise(() => {}) : Promise.resolve();
+    };
+    const first = assert.rejects(call("close"), /dialog_open/);
+    await pause(0);
+    const second = assert.rejects(call("close"), /dialog_open/);
+    if (!leave) emit("javascriptDialogClosed", { result: false });
+    await Promise.all([first, second]);
+    assert.equal(removals, 1);
+    assert.equal((await call("status")).state, "active");
+    if (leave) emit("javascriptDialogClosed", { result: true });
+    if (leave) {
+      await assert.rejects(call("close"), /closing/);
+      gone();
+      await pause(30);
+      assert.equal((await call("status")).state, "tab_closed");
+      assert.equal(removals, 1);
+    } else {
+      assert.ok((await call("snapshot")).ref);
+      assert.equal((await call("close")).closed, 9);
+      assert.equal(removals, 2);
+    }
+    assert.ok(!methods.includes("Page.handleJavaScriptDialog"));
+  }
+});
+test("a blocked close is reported while another tab's removal is unconfirmed", async () => {
+  const { chrome, call, emit, listeners } = await dialogFixture(2);
+  const removing = deferred();
+  chrome.tabs.remove = async (id) => {
+    if (id === 9) return removing.resolve();
+    listeners.detach({ tabId: 10 }, "target_closed");
+    emit("javascriptDialogOpening", { type: "beforeunload" });
+  };
+  const blocked = assert.rejects(call("close"), /dialog_open/);
+  await removing.promise;
+  const other = call("close", 2);
+  await blocked;
+  listeners.removed(10);
+  assert.equal((await other).closed, 10);
+  assert.equal((await call("status")).state, "active");
+});
+test("a close that a dialog did not stop still reports the dialog", async () => {
+  const { chrome, call, emit, listeners } = await dialogFixture();
+  chrome.tabs.remove = async () => {
+    emit("javascriptDialogOpening", { type: "beforeunload" });
+    emit("javascriptDialogClosed", { result: true });
+    listeners.detach({ tabId: 9 }, "target_closed");
+    listeners.removed(9);
+  };
+  const { closed, events } = await call("close");
+  assert.equal(closed, 9);
+  assert.deepEqual([...events], ["dialog_open", "dialog_closed"]);
+});
+test("input and close that never answer end as unknown without a retry", async () => {
+  for (const op of ["click", "close"]) {
+    const { chrome, call, click, clock, hook, sent } = await dialogFixture();
+    let removals = 0;
+    chrome.tabs.remove = () => (removals++, new Promise(() => {}));
+    clock.rate = 20;
+    hook.input = () => pause(265); // Just past the scaled five seconds.
+    await assert.rejects(op === "click" ? click() : call("close"), /outcome_unknown/);
+    await pause(30);
+    assert.equal(sent.length + removals, 1);
+    const state = op === "click" ? "active" : "profile_stopped";
+    assert.equal((await call("status")).state, state);
+  }
+});
+test("a removal check that never confirms stops every client within its limit", async () => {
+  for (const delay of [Infinity, 30]) {
+    const { chrome, call, clock, listeners } = await attachedFixture(2);
+    const [guard] = await chrome.tabs.query();
+    let queries = 0;
+    chrome.tabs.query = async () => {
+      queries++;
+      await (delay === Infinity ? new Promise(() => {}) : pause(delay));
+      return [guard, { ...guard, id: 9 }];
+    };
+    chrome.tabs.remove = async () => {
+      listeners.detach({ tabId: 9 }, "target_closed");
+      listeners.removed(9);
+    };
+    clock.rate = 20; // The one second limit passes in 50 ms.
+    const close = assert.rejects(call("close"), /outcome_unknown/);
+    await pause(5);
+    await assert.rejects(call("snapshot", 2), /profile_stopped/);
+    await close;
+    await pause(100);
+    assert.ok(queries <= 2);
+  }
+});
+test("a new tab is reported before the click is acknowledged and never adopted", async () => {
+  for (const openerTabId of [undefined, 1]) // 1 is the active guard tab.
+    for (const order of ["request first", "tab first", "late tab"]) {
+      const { chrome, call, click, emit, hook, listeners, messages } =
+        await dialogFixture();
+      let attaches = 0;
+      chrome.debugger.attach = async () => attaches++;
+      const created = () => listeners.created({ id: 50, openerTabId });
+      hook.input = (input) => {
+        if (input !== "mouseReleased") return;
+        if (order === "tab first") created();
+        emit("windowOpen", { url: "receipt" });
+        if (order === "request first") created();
+        if (order === "late tab") return void setTimeout(created, 600);
+        assert.equal(messages.at(-1).event, "new_tab_opened");
+        assert.equal(messages.at(-1).tabId, 9);
+      };
+      const { exit, events } = await click();
+      assert.equal(exit, 0);
+      assert.deepEqual([...events], ["window_open_requested", "new_tab_opened"]);
+      const raw = messages.find((m) => m.event === "tab_created");
+      assert.deepEqual([raw.tabId, raw.openerTabId], [50, openerTabId]);
+      assert.equal(attaches, 0);
+      await assert.rejects(call("snapshot", 1, { tab: 50 }), /unowned/);
+      const [guard] = await chrome.tabs.query();
+      chrome.windows.getAll = async () => [{ id: 5 }];
+      chrome.tabs.query = async () => [
+        guard,
+        { id: 50, windowId: 5, url: guard.url.replace("guard", "receipt") },
+      ];
+      assert.equal((await call("inventory")).safe, false);
+    }
+});
+test("each request is matched once, and never to a tab others could explain", async () => {
+  const { emit, listeners, messages, tick } = await dialogFixture(3);
+  const opened = () =>
+    messages.filter((m) => m.event === "new_tab_opened").map((m) => m.tabId);
+  tick(1000);
+  emit("windowOpen", {}, 9);
+  tick(20);
+  emit("windowOpen", {}, 10);
+  tick(150);
+  listeners.created({ id: 50 });
+  tick(900);
+  emit("windowOpen", {}, 11);
+  assert.deepEqual(opened(), []);
+  for (const id of [51, 52]) {
+    tick(1500);
+    emit("windowOpen", {}, 9);
+    listeners.created({ id });
+  }
+  assert.deepEqual(opened(), [9, 9]);
+  emit("windowOpen", {}, 9); // Never answered, so it must not claim a later tab.
+  tick(2000);
+  emit("windowOpen", {}, 9);
+  for (const id of [53, 54]) listeners.created({ id });
+  assert.deepEqual(opened(), [9, 9, 9]);
+});
+test("a new tab is matched to its request after the next click has started", async () => {
+  const { call, click, emit, hook, listeners, messages, tick } =
+    await dialogFixture();
+  hook.input = (input) => {
+    if (input === "mouseReleased") emit("windowOpen");
+  };
+  await click();
+  hook.input = (input) => {
+    if (input === "mousePressed") listeners.created({ id: 50 });
+  };
+  tick(620);
+  const { ref } = await call("snapshot");
+  await call("click", 1, { ref });
+  assert.ok(messages.some((m) => m.event === "new_tab_opened"));
+});
+test("a new tab is not claimed when it is missing, older or possibly another's", async () => {
+  for (const reason of ["missing", "older", "unasked", "other request", "other open"]) {
+    const { call, chrome, click, clock, decide, emit, hook, listeners, tick } =
+      await dialogFixture(2);
+    // An opener is only the active tab, so naming a leased one proves nothing.
+    const created = () => listeners.created({ id: 50, openerTabId: 9 });
+    if (reason === "older") created();
+    tick(1000);
+    hook.input = (input) => {
+      if (input !== "mouseReleased") return;
+      if (reason === "unasked") return created();
+      emit("windowOpen");
+      if (reason === "other request") emit("windowOpen", {}, 10);
+      if (reason === "other open") {
+        chrome.tabs.create = () => (created(), new Promise(() => {}));
+        void call("open", 3, page);
+      }
+      if (reason === "other request") created();
+    };
+    if (reason === "other open") decide((await call("start", 3)).id, "Allow");
+    clock.rate = 5;
+    const expected = reason === "unasked" ? [] : ["window_open_requested"];
+    assert.deepEqual([...(await click()).events], expected, reason);
   }
 });
