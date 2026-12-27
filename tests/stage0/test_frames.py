@@ -278,6 +278,17 @@ class RunTests(unittest.TestCase):
             self.rounds(side_effect=RuntimeError("no detach"))
         self.assertEqual((self.ran, self.cleaned), ((1, "A"), 1))
 
+    def test_failed_trial_reports_late_detach_without_replacing_error(self):
+        with (
+            patch("builtins.print") as output,
+            self.assertRaisesRegex(RuntimeError, "no detach"),
+        ):
+            self.rounds(
+                side_effect=RuntimeError("no detach"),
+                late=[{"event": "detach", "reason": "canceled_by_user"}],
+            )
+        self.assertIn("canceled_by_user", str(output.call_args))
+
     def test_event_read_during_cleanup_fails_the_round(self):
         with self.assertRaisesRegex(RuntimeError, "B events.*canceled_by_user"):
             self.rounds(late=[{"event": "detach", "reason": "canceled_by_user"}])

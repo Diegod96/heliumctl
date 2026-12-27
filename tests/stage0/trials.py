@@ -397,6 +397,7 @@ def check_child_focus(page, child, before, during, final):
 
 def unexpected(env, client, page):
     require(page in UNEXPECTED, "unknown test page")
+    others = [(c, list(c.events)) for c in env.clients.values() if c is not client]
     proof = request(env, client)
     run = env.site.new(client.alias)
     counts = env.site.snapshot()
@@ -527,4 +528,10 @@ def unexpected(env, client, page):
             observed == target == final[client.alias], "unexplained focus or tab change"
         )
     require(env.site.snapshot() - counts == effects, "wrong fixture effects")
-    print(client.alias, page, "unexpected UI trial passed")
+    check_observers(others)
+    return [*others, (client, events)]
+
+
+def check_observers(observers):
+    for client, earlier in observers:
+        require(client.events == earlier, f"unexpected events in profile {client.alias}")

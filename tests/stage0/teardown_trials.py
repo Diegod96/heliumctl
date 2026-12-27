@@ -159,7 +159,7 @@ def detach(env, client):
     tabs = client.call("baseline")["tabs"]
     client.events.clear()
     # This refusal shows the idle session is live and reads the worker clock. The
-    # final check also requires a full hold from the worker’s confirmation.
+    # final check also requires a full hold from the worker's confirmation.
     before = client.call("snapshot", idle, error="unowned")["at"]
     client.call("stop", active)
     old = {

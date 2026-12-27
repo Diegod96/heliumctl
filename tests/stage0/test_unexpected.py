@@ -18,9 +18,12 @@ class UnexpectedTests(unittest.TestCase):
         late=(),
         focus=0,
         stranger=False,
+        other_event=None,
+        cleanup_event=None,
     ):
         client = Mock(alias="A", events=[])
-        env = Mock()
+        other = Mock(alias="B", events=[])
+        env = Mock(clients={"A": client, "B": other})
         env.site.new.return_value = "run"
         effects = Counter({("run", page): 1})
         after = {
@@ -62,6 +65,8 @@ class UnexpectedTests(unittest.TestCase):
         env.site.snapshot.side_effect = [Counter(), effects]
 
         def reply(ticket):
+            if other_event:
+                other.events.append(other_event)
             client.events.extend(
                 {"event": "dispatch", "tabId": 2, "type": t}
                 for t in ("mousePressed", "mouseReleased")
@@ -89,7 +94,10 @@ class UnexpectedTests(unittest.TestCase):
             patch.object(trials, "request", return_value="proof"),
             patch.object(trials, "baseline", side_effect=[before, after, final]),
         ):
-            trials.unexpected(env, client, page)
+            seen = trials.unexpected(env, client, page)
+            if cleanup_event:
+                client.events.append(cleanup_event)
+            trials.check_observers(seen)
         client.send.assert_called_once_with("click", "proof", ref="@e1")
 
     def test_popup_requires_unowned_matching_child(self):
@@ -132,3 +140,11 @@ class UnexpectedTests(unittest.TestCase):
             )
         with self.assertRaisesRegex(RuntimeError, "dialog resolved"):
             self.observe("popup", late=[{"event": "dialog_closed", "accepted": True}])
+
+    def test_other_profile_and_cleanup_are_observed(self):
+        with self.assertRaisesRegex(RuntimeError, "profile B"):
+            self.observe("alert", other_event={"event": "tab_created", "tabId": 91})
+        with self.assertRaisesRegex(RuntimeError, "profile A"):
+            self.observe(
+                "alert", cleanup_event={"event": "dialog_closed", "accepted": True}
+            )

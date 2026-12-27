@@ -164,7 +164,13 @@ def main():
                 env.launch()
                 seen = [(c, frame_trial(env, c)) for c in env.clients.values()]
             finally:
-                env.cleanup()
+                offsets = [(c, len(c.events)) for c in env.clients.values()]
+                try:
+                    env.cleanup()
+                finally:
+                    for client, offset in offsets:
+                        if late := client.events[offset:]:
+                            print(client.alias, "events during cleanup", json.dumps(late))
         # Cleanup's inventory check also reads any event that arrived late.
         for client, earlier in seen:
             unchanged(client, earlier)

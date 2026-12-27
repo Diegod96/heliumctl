@@ -356,7 +356,7 @@ def main():
             if suite == "preflight":
                 preflight(env)
             elif suite == "unexpected":
-                trials.unexpected(env, env.clients[args.profile], args.case)
+                seen = trials.unexpected(env, env.clients[args.profile], args.case)
             elif suite == "teardown":
                 from teardown_trials import run
 
@@ -396,6 +396,9 @@ def main():
                             trials.concurrent(env, client)
         finally:
             env.cleanup()
+        if suite == "unexpected":
+            trials.check_observers(seen)
+            print(args.profile, args.case, "unexpected UI trial passed")
 
 
 if __name__ == "__main__":
