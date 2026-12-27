@@ -226,6 +226,35 @@ test("reject cleanup when an unrelated tab or copied guard URL is present", asyn
     assert.equal((await call("inventory")).safe, false);
   }
 });
+test("input requires a compositor frame from the same document before measurement", async () => {
+  for (const change of ["lost", "navigated", "none"]) {
+    const { chrome, call, listeners } = await attachedFixture();
+    const sent = clickable(chrome);
+    const { ref } = await call("snapshot");
+    const send = chrome.debugger.sendCommand;
+    const calls = [];
+    chrome.debugger.sendCommand = async (target, method, params) => {
+      calls.push(method);
+      if (method === "Page.captureScreenshot") {
+        assert.equal(target.tabId, 9);
+        assert.equal(params.clip.width * params.clip.height, 1);
+        if (change === "lost") throw new Error("no frame");
+        if (change === "navigated") listeners.updated(9, { status: "loading" });
+      }
+      return send(target, method, params);
+    };
+    const act = call("click", 1, { ref });
+    if (change === "none") {
+      await act;
+      assert.deepEqual(calls.slice(0, 2), ["Page.captureScreenshot", "DOM.getBoxModel"]);
+      assert.equal(sent.length, 2);
+    } else {
+      await assert.rejects(act, change === "lost" ? /no frame/ : /stale_ref/);
+      assert.deepEqual(calls, ["Page.captureScreenshot"]);
+      assert.equal(sent.length, 0);
+    }
+  }
+});
 test("tab changes stop a click in validation and a queued one", async () => {
   for (const event of ["activated", "moved", "detached", "removed", "replaced"])
     for (const phase of ["window", "tab", "hit"]) {

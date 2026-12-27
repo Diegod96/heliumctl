@@ -304,7 +304,8 @@ def preflight(env):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "suite", choices=["preflight", "inspect", "smoke", "concurrent", "reset"]
+        "suite",
+        choices=["preflight", "inspect", "smoke", "matrix", "concurrent", "reset"],
     )
     suite = parser.parse_args().suite
     if suite != "preflight":
@@ -318,6 +319,10 @@ def main():
             env.launch()
             if suite == "preflight":
                 preflight(env)
+            elif suite == "matrix":
+                for state in ["visible"] * 4 + ["covered"] * 4 + ["minimized"] * 2:
+                    for client in env.clients.values():
+                        trials.background(env, client, state)
             else:
                 for client in env.clients.values():
                     if suite == "inspect":

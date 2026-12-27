@@ -104,6 +104,17 @@ class Handler(BaseHTTPRequestHandler):
             pages[page] = f"""<button onclick="{page}('Fixture')">Show</button>"""
         if page not in pages:
             return self.send(404)
+        if page == "receipt":
+            # Encode the same unique marker in pixels, independent of fonts and OCR.
+            bits = f"10{int(site.runs[run], 16):048b}01"
+            strip = "".join(
+                f'<i style="flex:1;background:{"black" if bit == "1" else "white"}"></i>'
+                for bit in bits
+            )
+            pages[page] += (
+                '<div aria-hidden="true" style="position:fixed;inset:0 0 auto;'
+                f'height:16px;display:flex">{strip}</div>'
+            )
         marker = f"{run} {site.runs[run]}"
         self.send(
             200,

@@ -15,24 +15,26 @@ def require(condition, reason):
         raise RuntimeError(reason)
 
 
-def ui(env, client, action, code="-"):
+def ui_args(env, client, action, code="-"):
     env.verify()
     alias = client.alias
     guard = env.guards[alias].split("/")[-2]
+    return [
+        RUNNER,
+        action,
+        str(env.pid),
+        str(env.root),
+        env.eid,
+        guard,
+        alias,
+        env.site.origin,
+        code,
+    ]
+
+
+def ui(env, client, action, code="-"):
     return sp.check_output(
-        [
-            RUNNER,
-            action,
-            str(env.pid),
-            str(env.root),
-            env.eid,
-            guard,
-            alias,
-            env.site.origin,
-            code,
-        ],
-        text=True,
-        timeout=12,
+        ui_args(env, client, action, code), text=True, timeout=12
     ).strip()
 
 
@@ -67,12 +69,39 @@ def baseline(env):
     return result
 
 
-def background(env, client):
+def background(env, client, state="visible"):
     proof = request(env, client)
+    cover = None
+    try:
+        if state == "covered":
+            cover = sp.Popen(ui_args(env, client, "cover"), stdin=sp.PIPE)
+        elif state == "minimized":
+            ui(env, client, "minimize")
+        time.sleep(0.6)
+        background_trial(env, client, proof, state, str(cover.pid) if cover else "-")
+    finally:
+        if cover:
+            cover.stdin.close()
+            cover.wait(timeout=5)
+        if state == "minimized":
+            ui(env, client, "restore")
+            time.sleep(0.6)
+
+
+def background_trial(env, client, proof, state, cover):
     run = env.site.new(client.alias)
     before = baseline(env)
     counts = env.site.snapshot()
-    focus = ui(env, client, "focus")
+    focus = ui(env, client, "focus", cover)
+    (window,) = before[client.alias]["windows"]
+    if state == "minimized":
+        require(window["state"] == state and focus.endswith(" true"), "not minimized")
+    else:
+        require(window["state"] == "normal" and focus.endswith(" false"), "not normal")
+        if state == "visible":
+            require(
+                window["focused"] and focus == f"{env.pid} true false", "not visible"
+            )
     client.events.clear()
     attached = client.call("open", proof, run=run, page="start")["tabId"]
 
@@ -83,7 +112,7 @@ def background(env, client):
         require(len(owned) == 1 and not owned[0]["active"], "wrong target")
         tabs.remove(owned[0])
         require(
-            now == before and ui(env, client, "focus") == focus,
+            now == before and ui(env, client, "focus", cover) == focus,
             "unexpected window or focus change",
         )
 
@@ -107,11 +136,11 @@ def background(env, client):
     image = env.root / (run + ".png")
     with image.open("xb") as out:
         out.write(base64.b64decode(capture["data"], validate=True))
-    sp.run([RUNNER, "ocr", image, env.site.runs[run]], check=True)
+    sp.run([RUNNER, "receipt", image, env.site.runs[run]], check=True, timeout=5)
     check()
     require(client.call("close", proof)["closed"] == attached, "wrong close")
     require(
-        baseline(env) == before and focus == ui(env, client, "focus"),
+        baseline(env) == before and focus == ui(env, client, "focus", cover),
         "bystander changed",
     )
     require(
@@ -125,7 +154,7 @@ def background(env, client):
         dispatches == [("mousePressed", attached), ("mouseReleased", attached)],
         "wrong dispatch count or target",
     )
-    print(client.alias, "single background trial", clicked["ms"], "ms")
+    print(client.alias, state, "background trial passed", round(clicked["ms"], 2), "ms")
 
 
 def concurrent(env, client):

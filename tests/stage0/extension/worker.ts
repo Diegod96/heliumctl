@@ -395,6 +395,12 @@ async function action(s: Session, m: Request0) {
   }
   if (m.op !== "click") fail("unsupported");
   if (!m.ref || m.ref !== s.ref || !s.node) fail("stale_ref");
+  // In a never-painted background tab Helium can acknowledge input without
+  // delivering it. Force one compositor frame before measuring the target.
+  await command(s, "Page.captureScreenshot", {
+    clip: { x: 0, y: 0, width: 1, height: 1, scale: 1 },
+  });
+  authorized(s, gen);
   const { model } = await command(s, "DOM.getBoxModel", {
     backendNodeId: s.node,
   });

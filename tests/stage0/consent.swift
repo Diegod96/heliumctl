@@ -1,7 +1,6 @@
-// Test-only UI access. Use AXPress on verified native controls, never coordinate clicks.
+// Test-only UI access. Target verified native controls, never coordinate clicks.
 import AppKit
 import ApplicationServices
-import Vision
 
 func require(_ condition: Bool, _ message: String) {
   if !condition {
@@ -13,15 +12,25 @@ func require(_ condition: Bool, _ message: String) {
 let args = CommandLine.arguments
 require(args.count >= 2, "missing operation")
 let op = args[1]
-if op == "ocr" {
-  require(args.count == 4, "expected image and marker")
-  let request = VNRecognizeTextRequest()
-  request.usesLanguageCorrection = false
-  let handler = VNImageRequestHandler(url: URL(fileURLWithPath: args[2]))
-  try handler.perform([request])
-  let text = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(
-    separator: " ")
-  require(text.contains("Receipt") && text.contains(args[3]), "capture missing receipt marker")
+if op == "receipt" {
+  guard args.count == 4, args[3].count == 12, let marker = UInt64(args[3], radix: 16),
+    let data = try? Data(contentsOf: URL(fileURLWithPath: args[2])),
+    let image = NSBitmapImageRep(data: data),
+    image.pixelsWide >= 260, image.pixelsHigh >= 16
+  else {
+    require(false, "invalid receipt image or marker")
+    exit(1)
+  }
+  let expected = (2 << 50) | (marker << 2) | 1
+  for index in 0..<52 {
+    let x = (2 * index + 1) * image.pixelsWide / 104
+    guard let color = image.colorAt(x: x, y: 6)?.usingColorSpace(.genericGray) else { exit(1) }
+    let black = (expected >> (51 - index)) & 1 == 1
+    require(
+      color.alphaComponent == 1
+        && (black ? color.whiteComponent < 0.1 : color.whiteComponent > 0.9),
+      "capture missing receipt marker")
+  }
   exit(0)
 }
 let session = CGSessionCopyCurrentDictionary() as? [String: Any]
@@ -32,14 +41,14 @@ require(AXIsProcessTrusted(), "Accessibility is unavailable to this runner")
 if op == "check" { exit(0) }
 require(args.count == 9, "expected PID, root, extension, guard, alias, origin and code")
 let pid = pid_t(args[2]) ?? 0
-let root = URL(fileURLWithPath: args[3]).standardizedFileURL
+let root = URL(fileURLWithPath: args[3])
 let ext = args[4]
 let marker = args[5]
 let alias = args[6]
 let origin = args[7]
 let code = args[8]
 require(
-  pid > 1 && root.deletingLastPathComponent().path == "/private/tmp"
+  pid > 1 && args[3] == "/private/tmp/" + root.lastPathComponent
     && root.lastPathComponent.hasPrefix("hctl-"), "unexpected target")
 let lock = try FileManager.default.destinationOfSymbolicLink(
   atPath: root.appendingPathComponent("User Data/SingletonLock").path)
@@ -84,24 +93,128 @@ let win = unique(
   windows().filter {
     role($0) == "AXWindow" && string($0, "AXTitle").contains("heliumctl " + marker)
   }, "missing or ambiguous synthetic window")
-let native = tree(win)
+if op == "minimize" || op == "restore" {
+  let flag = op == "minimize" ? kCFBooleanTrue : kCFBooleanFalse
+  require(
+    AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, flag!) == .success,
+    "could not change test window state")
+  exit(0)
+}
+func bounds() -> CGRect {
+  var point = CGPoint.zero
+  var size = CGSize.zero
+  guard let position = attr(win, "AXPosition"), let extent = attr(win, "AXSize"),
+    AXValueGetValue(position as! AXValue, .cgPoint, &point),
+    AXValueGetValue(extent as! AXValue, .cgSize, &size),
+    size.width > 0, size.height > 0
+  else { exit(1) }
+  return CGRect(origin: point, size: size)
+}
+if op == "cover" {
+  let app = NSApplication.shared
+  app.setActivationPolicy(.accessory)
+  let rect = bounds()
+  let frame = CGRect(
+    x: rect.minX, y: NSScreen.screens[0].frame.height - rect.maxY,
+    width: rect.width, height: rect.height)
+  let cover = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+  cover.backgroundColor = .windowBackgroundColor
+  let title = NSTextField(labelWithString: "heliumctl • Covered window test")
+  title.frame.origin = CGPoint(x: 32, y: 32)
+  cover.contentView?.addSubview(title)
+  cover.orderFrontRegardless()
+  // Never leave an overlay if the parent harness exits.
+  FileHandle.standardInput.readabilityHandler = { _ in exit(0) }
+  DispatchQueue.main.asyncAfter(deadline: .now() + 45) { exit(1) }
+  app.run()
+  exit(1)
+}
 if op == "focus" {
+  if let cover = pid_t(code) {
+    let rows =
+      CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] ?? []
+    let target = bounds()
+    let matching = rows.filter { row in
+      guard let owner = row["kCGWindowOwnerPID"] as? pid_t, owner == pid || owner == cover,
+        let rect = row["kCGWindowBounds"] as? [String: CGFloat],
+        let frame = CGRect(dictionaryRepresentation: rect as CFDictionary)
+      else { return false }
+      return frame.contains(target) && row["kCGWindowAlpha"] as? Double == 1
+    }
+    require(
+      matching.first?["kCGWindowOwnerPID"] as? pid_t == cover
+        && matching.contains { $0["kCGWindowOwnerPID"] as? pid_t == pid }, "test window not covered"
+    )
+  }
   print(
     NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1,
     attr(win, "AXMain") as? Bool ?? false, attr(win, "AXMinimized") as? Bool ?? false)
   exit(0)
 }
+let native = tree(win)
 if op == "inspect" {
-  for e in native where ["AXButton", "AXMenuButton"].contains(role(e)) { print(role(e), label(e)) }
+  for e in native where ["AXButton", "AXMenuButton", "AXPopUpButton"].contains(role(e)) {
+    print(role(e), label(e))
+  }
   exit(0)
 }
 func buttons(_ elements: [AXUIElement], _ title: String) -> [AXUIElement] {
-  elements.filter { ["AXButton", "AXMenuButton"].contains(role($0)) && label($0).contains(title) }
+  elements.filter {
+    ["AXButton", "AXMenuButton", "AXPopUpButton"].contains(role($0)) && label($0).contains(title)
+  }
+}
+if op == "warning" {
+  print(buttons(native, "Debugging started").count)
+  exit(0)
+}
+require(["Allow", "Deny", "Stop", "native-stop", "reload"].contains(op), "unknown request")
+require(AXUIElementPerformAction(win, kAXRaiseAction as CFString) == .success, "raise failed")
+Thread.sleep(forTimeInterval: 0.25)
+func key(_ key: CGKeyCode) {
+  require(
+    NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+      && attr(win, "AXMain") as? Bool == true, "test window not focused")
+  for down in [true, false] {
+    CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: down)?.postToPid(pid)
+  }
+}
+
+if op == "reload" {
+  require(
+    code.range(of: "^" + alias + "[0-9a-f]{16}$", options: .regularExpression) != nil,
+    "invalid test run")
+  func select(_ name: String, _ page: String) {
+    let title = "heliumctl " + name
+    press(
+      unique(
+        tree(win).filter { role($0) == "AXRadioButton" && label($0).contains(title) },
+        "ambiguous test tab"))
+    Thread.sleep(forTimeInterval: 0.3)
+    require(
+      string(win, "AXTitle").hasPrefix(title)
+        && tree(win).contains {
+          role($0) == "AXWebArea"
+            && (attr($0, "AXURL") as? URL)?.absoluteString == origin + "/" + name + "/" + page
+        }, "test tab mismatch")
+  }
+  select(code, "controls")
+  press(unique(buttons(tree(win), "Reload"), "missing Reload"))
+  Thread.sleep(forTimeInterval: 0.4)
+  require(buttons(tree(win), "Reload").count == 1, "reload did not finish")
+  select(marker, "guard")
+  exit(0)
+}
+if op == "native-stop" {
+  let title = "Stop heliumctl test from debugging your browser"
+  if buttons(tree(win), title).isEmpty {
+    press(unique(buttons(tree(win), "Debugging started"), "no debugger warning"))
+    Thread.sleep(forTimeInterval: 0.2)
+  }
+  press(unique(buttons(tree(win), title), "missing or ambiguous native Stop"))
+  exit(0)
 }
 require(
-  ["Allow", "Deny", "Stop"].contains(op)
-    && code.range(of: "^[0-9a-f]{8}$", options: .regularExpression) != nil,
-  "unknown consent request")
+  code.range(of: "^[0-9a-f]{8}$", options: .regularExpression) != nil, "unknown consent request")
 let pinned = buttons(native, "heliumctl test")
 if pinned.isEmpty {
   press(unique(buttons(native, "Extensions"), "Extensions button unavailable"))
@@ -132,7 +245,16 @@ for _ in 0..<6 {
       nodes.filter {
         role($0) == "AXStaticText" && label($0).contains(where: { $0.contains(" • ") })
       }.count == 1, "ambiguous scope")
-    press(unique(buttons(nodes, op), "ambiguous decision"))
+    let button = unique(buttons(nodes, op), "ambiguous decision")
+    require(
+      AXUIElementSetAttributeValue(button, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        == .success, "focus failed")
+    Thread.sleep(forTimeInterval: 0.12)
+    require(attr(button, "AXFocused") as? Bool == true, "button not focused")
+    key(49)
+    Thread.sleep(forTimeInterval: 0.4)
+    key(53)
+    Thread.sleep(forTimeInterval: 0.2)
     exit(0)
   }
 }
