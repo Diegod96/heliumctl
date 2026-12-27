@@ -23,6 +23,8 @@ type Session = {
   expires: number;
   idle: number;
   tab?: number;
+  run?: string;
+  windowId?: number;
   ref?: string;
   node?: number;
   generation: number;
@@ -30,10 +32,25 @@ type Session = {
   queue: Promise<unknown>;
 };
 const sessions = new Map<string, Session>();
+const attached = new Set<number>();
+const removed = new Set<number>();
+const created = new Map<number, string>();
+let focusChanges = 0;
+chrome.tabs.onActivated.addListener(() => {
+  focusChanges++;
+});
+chrome.windows.onFocusChanged.addListener(() => {
+  focusChanges++;
+});
+chrome.tabs.onRemoved.addListener((id) => {
+  if (created.has(id)) removed.add(id);
+});
 const leases = new Map<number, Session>();
 const sleep = (n: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, n));
 let alias = "";
+let guardId: number | undefined;
+let guardWindow: number | undefined;
 let until = performance.now() + 6000;
 let clearing = 0;
 let reference = 0;
@@ -67,15 +84,19 @@ function revoke(s: Session, reason: string) {
   if (s.tab !== undefined && leases.get(s.tab) === s) {
     const tabId = s.tab;
     leases.delete(tabId);
+    if (!attached.delete(tabId)) {
+      refresh();
+      return;
+    }
     clearing++;
     void chrome.debugger
       .detach({ tabId })
       .catch(() => {})
       .finally(() => {
         clearing--;
-        if (!leases.size) until = performance.now() + 6000;
+        if (!attached.size) until = performance.now() + 6000;
       });
-    if (!leases.size && !resetting) reset("profile_reset");
+    if (!attached.size && !resetting) reset("profile_reset");
   }
   refresh();
 }
@@ -105,9 +126,10 @@ chrome.debugger.onDetach.addListener(({ tabId }, reason) => {
     reset("profile_stopped");
   } else if (s && tabId !== undefined) {
     leases.delete(tabId);
+    attached.delete(tabId);
     mainFrames.delete(tabId);
     revoke(s, "tab_closed");
-    if (!leases.size) reset("profile_reset");
+    if (!attached.size) reset("profile_reset");
   }
 });
 chrome.debugger.onEvent.addListener(({ tabId }, method, args: any) => {
@@ -173,20 +195,25 @@ chrome.runtime.onMessage.addListener((m, sender, respond) => {
   else if (s && m.decision === "Stop") revoke(s, "session_stopped");
   respond(true);
 });
-async function check(s: Session) {
-  authorized(s);
+async function check(s: Session, gen = s.generation) {
+  authorized(s, gen);
   if (s.tab === undefined) fail("unowned");
+  if (s.windowId === undefined || !s.run) fail("unowned");
+  const w = await chrome.windows.get(s.windowId);
+  authorized(s, gen);
   const tab = await chrome.tabs.get(s.tab);
-  const w = await chrome.windows.get(tab.windowId);
+  authorized(s, gen);
   if (
+    tab.active ||
+    tab.windowId !== s.windowId ||
     tab.incognito ||
+    w.incognito ||
     w.type !== "normal" ||
     tab.pendingUrl ||
-    !tab.url?.startsWith(config.origin + "/") ||
-    !tab.url.startsWith(config.origin + "/" + alias)
+    tab.status !== "complete" ||
+    !tab.url?.startsWith(config.origin + "/" + s.run + "/")
   )
     fail("wrong_target");
-  authorized(s);
   return tab;
 }
 async function command(
@@ -212,7 +239,16 @@ async function openTestTab(s: Session, m: Request0) {
     m.page === "guard"
   )
     fail("invalid_target");
-  const w = await chrome.windows.getLastFocused();
+  if (guardWindow === undefined || guardId === undefined) fail("wrong_window");
+  const w = await chrome.windows.get(guardWindow);
+  const guard = await chrome.tabs.get(guardId);
+  if (
+    !guard.active ||
+    guard.windowId !== guardWindow ||
+    guard.pendingUrl ||
+    guard.url !== config.guards[alias]
+  )
+    fail("wrong_window");
   if (w.type !== "normal" || w.incognito) fail("wrong_window");
   authorized(s);
   const tab = await chrome.tabs.create({
@@ -223,6 +259,9 @@ async function openTestTab(s: Session, m: Request0) {
   authorized(s);
   const tabId = tab.id!;
   s.tab = tabId;
+  s.run = m.run;
+  s.windowId = w.id;
+  created.set(tabId, config.origin + "/" + m.run + "/");
   leases.set(tabId, s);
   try {
     for (let i = 0; i < 100; i++) {
@@ -236,6 +275,8 @@ async function openTestTab(s: Session, m: Request0) {
       until = performance.now() + 6000;
       fail("profile_reset");
     }
+    attached.add(tabId);
+    await check(s);
     await command(s, "Page.enable");
     mainFrames.set(
       tabId,
@@ -253,10 +294,13 @@ async function action(s: Session, m: Request0) {
   if (m.tab !== undefined && m.tab !== s.tab) fail("unowned");
   if (m.op === "open") return openTestTab(s, m);
   if (s.events.includes("dialog_open")) fail("dialog_open");
-  await check(s);
   const gen = s.generation;
+  await check(s, gen);
+  authorized(s, gen);
   if (m.op === "snapshot") {
     const { nodes } = await command(s, "Accessibility.getFullAXTree");
+    authorized(s, gen);
+    await check(s, gen);
     authorized(s, gen);
     const controls = nodes.filter(
       (n: any) => !n.ignored && ["button", "link"].includes(n.role.value),
@@ -285,7 +329,14 @@ async function action(s: Session, m: Request0) {
       if (s.events.includes("dialog_open")) fail("dialog_open");
       await sleep(20);
     }
-    if (leases.has(id)) fail("outcome_unknown");
+    const remaining = await chrome.tabs.query({});
+    if (
+      leases.has(id) ||
+      s.state !== "tab_closed" ||
+      !removed.has(id) ||
+      remaining.some((t) => t.id === id)
+    )
+      fail("outcome_unknown");
     return { closed: id };
   }
   if (m.op !== "click") fail("unsupported");
@@ -301,7 +352,8 @@ async function action(s: Session, m: Request0) {
   let sent = false;
   try {
     for (const type of ["mousePressed", "mouseReleased"]) {
-      await check(s);
+      await check(s, gen);
+      authorized(s, gen);
       const hit = await command(s, "DOM.getNodeForLocation", { x, y });
       if (
         hit.backendNodeId !== s.node ||
@@ -336,9 +388,33 @@ async function action(s: Session, m: Request0) {
   }
 }
 async function handle(m: Request0) {
+  if (m.op === "inventory") {
+    const tabs = await chrome.tabs.query({});
+    const windows = await chrome.windows.getAll();
+    return {
+      safe:
+        windows.length === 1 &&
+        tabs.some(
+          (t) =>
+            t.id === guardId &&
+            t.windowId === guardWindow &&
+            t.url === config.guards[alias],
+        ) &&
+        tabs.every((t) => {
+          if (t.pendingUrl) return false;
+          if (t.windowId !== guardWindow) return false;
+          if (t.id === guardId && t.url === config.guards[alias]) return true;
+          const expected = created.get(t.id!);
+          return (
+            !!expected && !removed.has(t.id!) && t.url?.startsWith(expected)
+          );
+        }),
+    };
+  }
   if (m.op === "baseline") {
     const tabs = await chrome.tabs.query({});
     return {
+      focusChanges,
       tabs: tabs.map(({ id, active, windowId }) => ({ id, active, windowId })),
       windows: (await chrome.windows.getAll()).map(
         ({ id, state, focused }) => ({ id, state, focused }),
@@ -410,6 +486,10 @@ async function initialize() {
       tabs.some((t) => t.url === url),
     );
     if (matches.length === 1) {
+      const guard = tabs.find((t) => t.url === matches[0][1]);
+      if (!guard?.active || guard.incognito || tabs.length !== 1) return;
+      guardId = guard.id;
+      guardWindow = guard.windowId;
       alias = matches[0][0];
       break;
     }

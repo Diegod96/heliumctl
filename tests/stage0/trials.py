@@ -72,6 +72,7 @@ def background(env, client):
     before = baseline(env)
     counts = env.site.snapshot()
     focus = ui(env, client, "focus")
+    client.events.clear()
     attached = client.call("open", proof, run=run, page="start")["tabId"]
 
     def check():
@@ -116,6 +117,13 @@ def background(env, client):
         env.site.snapshot() - counts == {(run, "start"): 1, (run, "receipt"): 1},
         "wrong effects",
     )
+    dispatches = [
+        (e["type"], e["tabId"]) for e in client.events if e["event"] == "dispatch"
+    ]
+    require(
+        dispatches == [("mousePressed", attached), ("mouseReleased", attached)],
+        "wrong dispatch count or target",
+    )
     print(client.alias, "single background trial", clicked["ms"], "ms")
 
 
@@ -143,14 +151,26 @@ def last_detach(env, client):
     client.call("open", a, run=env.site.new(client.alias), page="start")
     pending = secrets.token_hex(32)
     grant = client.call("start", pending)
+    waiting = client.send("wait", pending, requestId=grant["id"])
+    require(
+        client.call("status", pending)["state"] == "pending"
+        and waiting not in client.responses,
+        "wait did not remain pending",
+    )
+    started = time.monotonic()
     client.call("close", a)
-    client.call("wait", pending, error="profile_reset", requestId=grant["id"])
+    client.result(waiting, error="profile_reset")
     client.call("open", b, error="profile_reset")
     delay = client.call("start", secrets.token_hex(32), error="profile_cooling_down")[
         "delay"
     ]
-    require(0 < delay <= 6000, "invalid cooldown")
-    time.sleep(delay / 1000 + 0.1)
+    elapsed = time.monotonic() - started
+    require(6000 - elapsed * 1000 <= delay <= 6000, "invalid cooldown")
+    time.sleep(max(0, 5.75 - elapsed))
+    client.call("start", secrets.token_hex(32), error="profile_cooling_down")
+    time.sleep(0.35)
     for proof in [b, pending]:
         client.call("open", proof, error="profile_reset")
-    print(client.alias, "pending and idle reset after last close")
+    fresh = request(env, client)
+    client.call("stop", fresh)
+    print(client.alias, "pending wait reset and fresh approval")

@@ -49,6 +49,7 @@ class Client:
         sock.settimeout(20)
         self.sock = sock
         self.events = []
+        self.responses = {}
         require(struct.unpack("=i", exact(sock, 4))[0] == pid, "wrong browser PID")
         hello = receive(sock)
         require(
@@ -58,21 +59,26 @@ class Client:
         self.alias = hello["alias"]
         self.install = hello["install"]
 
-    def call(self, op, proof="", error=None, **args):
+    def send(self, op, proof="", **args):
         request = secrets.token_hex(8)
         payload = json.dumps(dict(args, op=op, proof=proof, id=request)).encode()
         self.sock.sendall(struct.pack("=I", len(payload)) + payload)
-        while True:
+        return request
+
+    def result(self, request, error=None):
+        while request not in self.responses:
             msg = receive(self.sock)
             if "event" in msg:
                 self.events.append(msg)
                 continue
-            require(msg.get("request") == request, "mismatched response")
-            require(
-                msg.get("error") == error,
-                f"{op} expected {error}, got {msg.get('error')}",
-            )
-            return msg if error else msg["result"]
+            require(msg["request"] not in self.responses, "duplicate response")
+            self.responses[msg["request"]] = msg
+        msg = self.responses.pop(request)
+        require(msg.get("error") == error, f"expected {error}, got {msg.get('error')}")
+        return msg if error else msg["result"]
+
+    def call(self, op, proof="", error=None, **args):
+        return self.result(self.send(op, proof, **args), error)
 
 
 class Environment:
@@ -216,6 +222,13 @@ class Environment:
             )
 
     def cleanup(self):
+        if self.pid:
+            self.verify()
+            require(
+                set(self.clients) == set(PROFILES)
+                and all(c.call("inventory")["safe"] for c in self.clients.values()),
+                f"unknown test inventory, preserving instance and {self.root}",
+            )
         for c in self.clients.values():
             c.sock.close()
         self.listener.close()
@@ -238,7 +251,8 @@ class Environment:
             else:
                 raise RuntimeError("test browser still running, preserving test root")
         require(
-            not self.lock.is_symlink() or self.pid,
+            not self.lock.is_symlink()
+            or (self.pid and os.readlink(self.lock).endswith(f"-{self.pid}")),
             "unknown owner, preserving test root",
         )
         require(

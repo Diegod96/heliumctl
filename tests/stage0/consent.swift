@@ -98,16 +98,6 @@ if op == "inspect" {
 func buttons(_ elements: [AXUIElement], _ title: String) -> [AXUIElement] {
   elements.filter { ["AXButton", "AXMenuButton"].contains(role($0)) && label($0).contains(title) }
 }
-if op == "native-stop" {
-  let warning = native.filter {
-    label($0).contains(where: {
-      $0.contains("heliumctl test") && $0.localizedCaseInsensitiveContains("debug")
-    })
-  }
-  require(!warning.isEmpty, "no verified native warning")
-  press(unique(buttons(native, "Stop"), "missing or ambiguous native Stop"))
-  exit(0)
-}
 require(
   ["Allow", "Deny", "Stop"].contains(op)
     && code.range(of: "^[0-9a-f]{8}$", options: .regularExpression) != nil,
@@ -117,13 +107,13 @@ if pinned.isEmpty {
   press(unique(buttons(native, "Extensions"), "Extensions button unavailable"))
   Thread.sleep(forTimeInterval: 0.4)
   press(
-    unique(buttons(windows().flatMap { tree($0) }, "heliumctl test"), "missing extension action"))
+    unique(buttons(tree(win), "heliumctl test"), "missing extension action"))
 } else {
   press(unique(pinned, "ambiguous extension action"))
 }
 Thread.sleep(forTimeInterval: 0.6)
 let popup = unique(
-  windows().flatMap { tree($0) }.filter {
+  tree(win).filter {
     role($0) == "AXWebArea"
       && (attr($0, "AXURL") as? URL)?.absoluteString == "chrome-extension://" + ext + "/popup.html"
   }, "missing verified approval popup")
