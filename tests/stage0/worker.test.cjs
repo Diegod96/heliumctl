@@ -321,7 +321,8 @@ test("closing the last tab resets others at once and holds from the detach", asy
   const failed = messages.at(-1);
   assert.equal(failed.error, "profile_cooling_down");
   assert.equal(failed.at, at + 10);
-  assert.equal(failed.at + failed.delay, at + 6000);
+  assert.equal(failed.until, at + 6000);
+  assert.equal(failed.at + failed.delay, failed.until);
 });
 // Client 1 has tab 9 attached while the attach of client 2's tab 10 is pending.
 async function attachingFixture() {

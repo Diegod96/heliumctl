@@ -557,7 +557,7 @@ async function initialize() {
       (result) => tell({ request: m.id, result }),
       (err) => {
         const at = performance.now();
-        tell({ request: m.id, error: err.message, delay: retry(at), at });
+        tell({ request: m.id, error: err.message, delay: retry(at), at, until });
       },
     );
   });

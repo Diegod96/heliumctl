@@ -1,6 +1,7 @@
 """Live trials only. Never synthesize a consent response."""
 
 import base64
+import math
 import secrets
 import subprocess as sp
 import time
@@ -171,10 +172,13 @@ def last_detach(env, client):
         refused = client.call(
             "start", secrets.token_hex(32), error="profile_cooling_down"
         )
-        # The worker rounds delay up, so this can overstate the hold by up to 1 ms.
-        # round() only absorbs float error.
-        hold = round(refused["at"] + refused["delay"] - detached[0]["at"], 3)
-        require(0 < refused["delay"] <= limit and hold >= 6000, "invalid cooldown")
+        # The displayed retry delay rounds up. Check the actual deadline separately.
+        require(
+            0 < refused["delay"] <= limit
+            and refused["until"] >= detached[0]["at"] + 6000
+            and math.ceil(refused["until"] - refused["at"]) == refused["delay"],
+            "invalid cooldown",
+        )
         time.sleep(max(0, refused["delay"] / 1000 - 0.25))
     time.sleep(0.35)
     for proof in [b, pending]:
