@@ -55,7 +55,13 @@ def eventually(check, reason):
 
 
 def observed(client):
-    return [(e["tabId"], e.get("type") or e["reason"]) for e in client.events]
+    return [
+        (e["event"], e["tabId"], e.get("type") or e["reason"]) for e in client.events
+    ]
+
+
+def click_events(tab):
+    return [("dispatch", tab, "mousePressed"), ("dispatch", tab, "mouseReleased")]
 
 
 def blocked(env, client, proof, ref, reason):
@@ -70,11 +76,11 @@ def survives(client, proof, run, tab, ref):
     require(clicked["exit"] == 0 and clicked["navigated"], "missing navigation")
     text = client.call("snapshot", proof)["text"]
     require(run in text and "Receipt" in text, "wrong receipt")
+    client.call("close", proof)
     require(
-        observed(client) == [(tab, "mousePressed"), (tab, "mouseReleased")],
+        observed(client) == click_events(tab) + [("detach", tab, "target_closed")],
         f"wrong events: {observed(client)}",
     )
-    client.call("close", proof)
 
 
 def other_profile(env, client):
@@ -93,11 +99,36 @@ def active_stop(env, client):
 
     clicks = [client.send("click", active, ref=ref) for _ in range(CLICKS)]
     client.call("baseline")  # The worker has now queued every click.
-    client.result(clicks[0])  # Input works before Stop.
+    client.result(clicks[0])
+    require(observed(client) == click_events(tab), "wrong events before Stop")
     trials.ui(env, client, "native-stop")
-    client.result(clicks[-1], error="profile_stopped")
-    # The queue is ordered, so every earlier response has arrived.
-    errors = [client.responses.pop(c).get("error") for c in clicks[1:-1]]
+
+    # Responses and events share one ordered stream.
+    stop = ("detach", tab, "canceled_by_user")
+    done, interrupted, rest = 1, None, iter(clicks[1:])
+    for click in rest:
+        try:
+            client.result(click)
+        except RuntimeError as error:
+            interrupted = str(error)
+            break
+        require(stop not in observed(client), "click succeeded after Stop")
+        done += 1
+    for click in rest:
+        client.result(click, error="profile_stopped")
+    seen = observed(client)
+    sent = len(seen) - 1
+    require(
+        seen == (click_events(tab) * CLICKS)[:sent] + [stop],
+        f"unconfirmed native Stop or wrong dispatch: {seen}",
+    )
+    # A click already sent has an uncertain effect, and it must say so.
+    partial = sent - 2 * done
+    expected = "outcome_unknown" if partial else "profile_stopped"
+    require(
+        0 <= partial <= 2 and interrupted == f"expected None, got {expected}",
+        f"wrong result for the interrupted click: {interrupted}",
+    )
 
     require(env.site.snapshot()[run, "controls"] == 1, "unexpected navigation")
     trials.ui(env, client, "reload", run)
@@ -111,19 +142,7 @@ def active_stop(env, client):
 
     # This reply ends the observation window, so check the target's events after it.
     require(client.call("baseline")["tabs"] == tabs, "unexpected tab change")
-    seen = observed(client)
-    pairs = [(tab, "mousePressed"), (tab, "mouseReleased")] * CLICKS
-    sent = len(seen) - 1
-    require(
-        seen == pairs[:sent] + [(tab, "canceled_by_user")],
-        f"unconfirmed native Stop or wrong dispatch: {seen}",
-    )
-    # Only a click already sent may have an uncertain effect, and it must say so.
-    done = errors.count(None)
-    partial = sent - 2 * (done + 1)
-    expected = [None] * done + ["outcome_unknown"] * (partial > 0)
-    expected += ["profile_stopped"] * (len(errors) - len(expected))
-    require(0 <= partial <= 2 and errors == expected, f"wrong results: {errors}")
+    require(observed(client) == seen, "dispatch after Stop")
     require(
         env.site.snapshot() - counts
         == {

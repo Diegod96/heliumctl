@@ -6,6 +6,23 @@ import run
 import stop_trials
 from fixture import Site
 
+# What the worker sends when Stop lands. "queue" answers the clicks still waiting.
+STOPS = {
+    None: "press detach unknown queue",
+    "between clicks": "detach stopped queue",
+    "after both events": "press release detach unknown queue",
+    "no callback": "press unknown queue",
+    "early detach": "press unknown queue",
+    "late detach": "press unknown queue detach",
+    "wrong reason": "press closed unknown queue",
+    "wrong event": "press error unknown queue",
+    "late dispatch": "press detach release unknown queue",
+    "false success": "press release detach ok queue",
+    "hidden effect": "press detach stopped queue",
+    "stale": "detach stale queue",
+    "leaked click": "press detach unknown ok queue",
+}
+
 
 class Profile(run.Client):
     """Scripted worker replies behind the real response matching. No browser runs."""
@@ -33,6 +50,9 @@ class Profile(run.Client):
         for kind in types or ("mousePressed", "mouseReleased"):
             self.inbox.append({"event": "dispatch", "tabId": tab, "type": kind})
 
+    def detach(self, tab, reason="canceled_by_user", event="detach"):
+        self.inbox.append({"event": event, "tabId": tab, "reason": reason})
+
     def send(self, op, proof="", **args):
         ticket = secrets.token_hex(8)
         if self.late:
@@ -46,6 +66,8 @@ class Profile(run.Client):
         s = self.sessions.get(proof)
         self.log.append((self.alias, op, s and s["n"]))
         if op == "baseline":
+            if self.fault == "early detach" and self.queue:
+                self.detach(2)
             self.reply(ticket, delay=0, tabs=list(self.tabs))
         elif op == "start":
             scope = dict(alias=self.alias, origin=self.site.origin)
@@ -67,11 +89,17 @@ class Profile(run.Client):
             self.reply(ticket, "unowned")
         elif op == "snapshot":
             text = s["run"] + (" Receipt" if s["page"] == "receipt" else "")
-            self.reply(ticket, ref="@e1", text=text)
+            s["ref"] = f"@{self.alias}{s['n']}"
+            self.reply(ticket, ref=s["ref"], text=text)
         elif op == "close":
             if self.fault == "dispatch during control":
                 self.peer.dispatch(2, "mousePressed")
+            if self.fault == "dispatch during close":
+                self.dispatch(3, "mousePressed")
+            self.detach(s["tab"], "target_closed")
             self.reply(ticket, closed=s["tab"])
+        elif args["ref"] != s["ref"]:
+            self.reply(ticket, "stale_ref")
         elif s["page"] == "controls" and self.queue:
             self.queue.append(ticket)
         else:
@@ -82,28 +110,34 @@ class Profile(run.Client):
                 self.load(s["run"], "receipt")
             wrong = self.fault == "wrong tab" and self.alias == "A"
             self.dispatch(1 if wrong else s["tab"])
-            self.reply(ticket, exit=0, navigated=s["page"] == "receipt")
+            failed = self.fault == "first click" and "outcome_unknown"
+            self.reply(ticket, failed, exit=0, navigated=s["page"] == "receipt")
         return ticket
 
     def native_stop(self):
-        _, finished, current, *rest = self.queue
+        _, finished, *waiting = self.queue
         self.dispatch(2)
         self.reply(finished, exit=0)
-        result = {"hidden effect": "profile_stopped", "stale": "stale_ref"}
-        if self.fault not in ("stale", "between clicks"):
-            self.dispatch(2, "mousePressed")
-        if self.fault != "no callback":
-            reason = "target_closed" if self.fault == "reason" else "canceled_by_user"
-            self.inbox.append({"event": "detach", "tabId": 2, "reason": reason})
-        if self.fault == "late dispatch":
-            self.dispatch(2, "mouseReleased")
-        if self.fault == "between clicks":
-            self.reply(current, "profile_stopped")
-        else:
-            self.reply(current, result.get(self.fault, "outcome_unknown"))
-        for n, ticket in enumerate(rest):
-            leaked = self.fault == "queue" and n == 0
-            self.reply(ticket, None if leaked else "profile_stopped")
+        errors = {
+            "ok": None,
+            "stopped": "profile_stopped",
+            "unknown": "outcome_unknown",
+            "stale": "stale_ref",
+        }
+        for step in STOPS.get(self.fault, STOPS[None]).split():
+            if step in errors:
+                self.reply(waiting.pop(0), errors[step], exit=0)
+            elif step == "queue":
+                for ticket in waiting:
+                    self.reply(ticket, "profile_stopped")
+            elif step == "detach":
+                self.detach(2)
+            elif step == "closed":
+                self.detach(2, "target_closed")
+            elif step == "error":
+                self.detach(2, event="error")
+            else:
+                self.dispatch(2, {"press": "mousePressed"}.get(step, "mouseReleased"))
         for s in self.sessions.values():
             if "tab" in s or self.fault != "idle":
                 s["state"] = "profile_stopped"
@@ -117,6 +151,8 @@ def ui(env, client, action, code="-"):
     client.log.append((client.alias, action, chosen[0]["n"] if chosen else None))
     if action == "native-stop":
         client.native_stop()
+        if client.fault == "unsupported":
+            raise RuntimeError("no Stop control")
     elif action == "reload":
         if client.fault == "late reload":
             client.late = code
@@ -129,6 +165,14 @@ def ui(env, client, action, code="-"):
     elif client.fault != "ignored":
         everyone = client.sessions.values()
         client.stopping.extend(everyone if client.fault == "sibling" else chosen)
+
+
+def approval(alias, n):
+    return [(alias, op, n) for op in ("start", "Allow", "wait")]
+
+
+def steps(alias, n, *ops):
+    return [(alias, op, n) for op in ops]
 
 
 @patch("builtins.print", Mock())  # No live trial ran.
@@ -151,60 +195,72 @@ class StopTests(unittest.TestCase):
                 self.attempt(trial, fault)
 
     def test_native_stop_order_without_retries(self):
-        for fault in (None, "between clicks"):
-            log = self.attempt(stop_trials.active_stop, fault)
-            self.assertEqual(log.count(("A", "native-stop", None)), 1)
-            stop = log.index(("A", "native-stop", None))
-            self.assertEqual(
-                log[stop - stop_trials.CLICKS - 1 :],
-                [("A", "click", 0)] * stop_trials.CLICKS
-                + [
-                    ("A", "baseline", None),
-                    ("A", "native-stop", None),
-                    ("A", "reload", None),
-                    ("A", "click", 0),
-                    ("A", "open", 0),
-                    ("A", "click", 1),
-                    ("A", "open", 1),
-                    ("B", "click", 0),
-                    ("B", "snapshot", 0),
-                    ("B", "close", 0),
-                    ("A", "baseline", None),
-                ],
-            )
+        for fault in (None, "between clicks", "after both events"):
+            with self.subTest(fault):
+                self.assertEqual(
+                    self.attempt(stop_trials.active_stop, fault),
+                    steps("B", None, "baseline")
+                    + approval("B", 0)
+                    + steps("B", 0, "open", "snapshot")
+                    + steps("A", None, "baseline")
+                    + approval("A", 0)
+                    + steps("A", None, "baseline")
+                    + approval("A", 1)
+                    + steps("A", 0, "open", "snapshot")
+                    + steps("A", None, "baseline")
+                    + steps("A", 0, "click") * stop_trials.CLICKS
+                    + steps("A", None, "baseline", "native-stop", "reload")
+                    + steps("A", 0, "click", "open")
+                    + steps("A", 1, "click", "open")
+                    + steps("B", 0, "click", "snapshot", "close")
+                    + steps("A", None, "baseline"),
+                )
 
     def test_native_stop_rejects_each_broken_guarantee(self):
         self.rejects(
             stop_trials.active_stop,
             {
+                "first click": "expected None, got outcome_unknown",
+                "early detach": "wrong events before Stop",
+                "wrong tab": "wrong events before Stop",
+                "unsupported": "no Stop control",
                 "no callback": "unconfirmed native Stop",
-                "reason": "unconfirmed native Stop",
+                "late detach": "unconfirmed native Stop",
+                "wrong reason": "unconfirmed native Stop",
+                "wrong event": "unconfirmed native Stop",
                 "late dispatch": "wrong dispatch",
-                "dispatch during control": "wrong dispatch",
-                "wrong tab": "wrong dispatch",
-                "hidden effect": "wrong results",
-                "stale": "wrong results",
-                "queue": "wrong results",
-                "idle": "expected profile_stopped, got unowned",
-                "tab": "unexpected tab change",
+                "false success": "click succeeded after Stop",
+                "hidden effect": "wrong result",
+                "stale": "wrong result",
+                "leaked click": "expected profile_stopped, got None",
                 "late reload": "unconfirmed manual navigation",
+                "idle": "expected profile_stopped, got unowned",
                 "profile": "expected None, got profile_stopped",
+                "tab": "unexpected tab change",
+                "dispatch during control": "dispatch after Stop",
             },
         )
 
     def test_session_stop_order_without_retries(self):
-        log = self.attempt(stop_trials.session_stop)
+        # A0 is kept, A1 has a tab, A2 has none. The popup's message lands late.
+        stopped = ("Stop", "status", "status", "click", "open")
         self.assertEqual(
-            log[log.index(("A", "Stop", 2)) :],
-            [
-                step
-                for n in (2, 1)  # Idle first, then leased. Session 0 is kept.
-                for step in [("A", "Stop", n)]
-                + [("A", "status", n)] * 2
-                + [("A", "click", n), ("A", "open", n)]
-            ]
-            + [("A", "baseline", None)]
-            + [(a, op, 0) for a in "BA" for op in ("click", "snapshot", "close")],
+            self.attempt(stop_trials.session_stop),
+            steps("B", None, "baseline")
+            + approval("B", 0)
+            + steps("B", 0, "open", "snapshot")
+            + steps("A", None, "baseline")
+            + approval("A", 0)
+            + steps("A", 0, "open", "snapshot")
+            + approval("A", 1)
+            + approval("A", 2)
+            + steps("A", 1, "open", "snapshot")
+            + steps("A", None, "baseline")
+            + steps("A", 2, *stopped)
+            + steps("A", 1, *stopped)
+            + steps("A", None, "baseline")
+            + steps("B", 0, "click", "snapshot", "close")
+            + steps("A", 0, "click", "snapshot", "close"),
         )
 
     def test_session_stop_rejects_wrong_scope(self):
@@ -213,5 +269,6 @@ class StopTests(unittest.TestCase):
             {
                 "sibling": "expected None, got session_stopped",
                 "ignored": "unconfirmed session Stop",
+                "dispatch during close": "wrong events",
             },
         )
