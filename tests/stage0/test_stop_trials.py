@@ -13,6 +13,7 @@ STOPS = {
     "after both events": "press release detach unknown queue",
     "pending command": "detached detach queue",
     "lost acknowledgment": "press unknown stale-queue detach",
+    "unconfirmed release lost": "press lost-release detach unknown queue",
     "no callback": "finish",
     "early detach": "press unknown queue",
     "late detach": "press unknown queue detach",
@@ -51,9 +52,14 @@ class Profile(run.Client):
         with self.site.lock:
             self.site.counts[run, page] += 1
 
-    def dispatch(self, tab, *types):
-        for kind in types or ("mousePressed", "mouseReleased"):
+    def dispatch(self, tab, *types, lost=False):
+        types = types or ("mousePressed", "mouseReleased")
+        for kind in types:
             self.inbox.append({"event": "dispatch", "tabId": tab, "type": kind})
+        for s in self.sessions.values():
+            if s.get("tab") == tab and s["page"] == "controls":
+                if "mouseReleased" in types and not lost:
+                    self.load(s["run"], "effect-0")
 
     def attach(self, tab):
         self.inbox.append({"event": "attach", "tabId": tab})
@@ -127,15 +133,24 @@ class Profile(run.Client):
                 s["page"] = "receipt"
                 self.load(s["run"], "receipt")
             wrong = self.fault == "wrong tab" and self.alias == "A"
-            self.dispatch(1 if wrong else s["tab"])
+            lost = self.fault == "first click lost"
+            self.dispatch(1 if wrong else s["tab"], lost=lost)
             failed = self.fault == "first click" and "outcome_unknown"
-            self.reply(ticket, failed, exit=0, navigated=s["page"] == "receipt")
+            uncertain = self.fault == "first click uncertain" and self.alias == "A"
+            result = dict(exit=2, effect="unknown") if uncertain else dict(exit=0)
+            self.reply(ticket, failed, navigated=s["page"] == "receipt", **result)
         return ticket
 
     def native_stop(self):
         _, finished, *waiting = self.queue
-        self.dispatch(2)
-        self.reply(finished, exit=0)
+        self.dispatch(2, lost=self.fault == "later click lost")
+        extra = {"click delivered twice": "effect-0", "wrong button": "effect-1"}
+        if self.fault in extra:
+            s = next(s for s in self.sessions.values() if "tab" in s)
+            self.load(s["run"], extra[self.fault])
+        uncertain = self.fault == "later click uncertain"
+        result = dict(exit=2, effect="unknown") if uncertain else dict(exit=0)
+        self.reply(finished, **result)
         errors = {
             "ok": None,
             "stopped": "profile_stopped",
@@ -164,7 +179,8 @@ class Profile(run.Client):
             elif step == "error":
                 self.detach(2, event="error")
             else:
-                self.dispatch(2, {"press": "mousePressed"}.get(step, "mouseReleased"))
+                kind = "mousePressed" if step == "press" else "mouseReleased"
+                self.dispatch(2, kind, lost=step == "lost-release")
         for s in self.sessions.values():
             if "tab" in s or self.fault != "idle":
                 s["state"] = "profile_stopped"
@@ -232,6 +248,7 @@ class StopTests(unittest.TestCase):
             "after both events",
             "pending command",
             "lost acknowledgment",
+            "unconfirmed release lost",
         ):
             with self.subTest(fault):
                 self.assertEqual(
@@ -261,6 +278,12 @@ class StopTests(unittest.TestCase):
             stop_trials.active_stop,
             {
                 "first click": "expected None, got outcome_unknown",
+                "first click uncertain": "expected None, got .*'exit': 2",
+                "first click lost": "never reached the page",
+                "later click lost": "received 1 clicks, 2 confirmed",
+                "click delivered twice": "received 3 clicks, 2 confirmed",
+                "wrong button": "wrong effects",
+                "later click uncertain": "got .*'exit': 2",
                 "idle ended early": "idle session ended",
                 "early detach": "wrong events before Stop",
                 "wrong tab": "wrong events before Stop",

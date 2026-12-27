@@ -9,6 +9,9 @@ Either must exit nonzero if its control is missing or ambiguous.
 
 The worker must report "attach" before each debugger.attach call. A lease requires
 that event, and any later one fails the trial, even if the attach itself failed.
+
+The fixture's "controls" page must request "effect-0" for each trusted click on its
+first button, and "effect-N" for any other button.
 """
 
 import secrets
@@ -72,10 +75,12 @@ def click_events(tab):
 
 
 def outcome(client, ticket):
+    """Return None only for a confirmed success, not for any reply without an error."""
     try:
-        client.result(ticket)
+        result = client.result(ticket)
     except RuntimeError as error:
         return str(error).partition("got ")[2]
+    return None if result.get("exit") == 0 else str(result)
 
 
 def blocked(env, client, proof, ref, reason):
@@ -114,8 +119,13 @@ def active_stop(env, client):
     clicks = [client.send("click", active, ref=ref) for _ in range(CLICKS)]
     # The worker answers in order, so this also confirms that every click is queued.
     require(client.call("status", idle)["state"] == "active", "idle session ended")
-    client.result(clicks[0])
+    error = outcome(client, clicks[0])
+    require(error is None, f"expected None, got {error}")
     require(observed(client) == click_events(tab), "wrong events before Stop")
+    eventually(
+        lambda: env.site.snapshot()[run, "effect-0"] >= 1,
+        "first click never reached the page",
+    )
     trials.ui(env, client, "native-stop")
 
     # Responses and events share one ordered stream. On Stop, Chromium rejects a
@@ -160,10 +170,18 @@ def active_stop(env, client):
     # This reply ends the observation window, so check the target's events after it.
     require(client.call("baseline")["tabs"] == tabs, "unexpected tab change")
     require(observed(client) == seen, "dispatch or attach after Stop")
+    effects = env.site.snapshot() - counts
+    delivered = effects[run, "effect-0"]
+    # Only a click that sent its release without confirmation may add one.
     require(
-        env.site.snapshot() - counts
+        delivered == done or (sent == 2 * done + 2 and delivered == done + 1),
+        f"page received {delivered} clicks, {done} confirmed",
+    )
+    require(
+        effects
         == {
             (run, "controls"): 2,  # The second is the manual navigation.
+            (run, "effect-0"): delivered,
             (control[1], "start"): 1,
             (control[1], "receipt"): 1,
         },
