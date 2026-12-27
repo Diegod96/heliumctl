@@ -198,8 +198,8 @@ def last_detach(env, client, stop_at=None):
     )
     if stop_at is not None:
         require(stop_at in (1, 4), "unexpected Stop timing")
-    # Probe at once, then within 250 ms of the deadline, all on the worker's clock.
-    for limit in (6000, 250):
+
+    def refusal(limit):
         refused = client.call(
             "start", secrets.token_hex(32), error="profile_cooling_down"
         )
@@ -210,6 +210,11 @@ def last_detach(env, client, stop_at=None):
             and math.ceil(refused["until"] - refused["at"]) == refused["delay"],
             "invalid cooldown",
         )
+        return refused
+
+    # Probe at once, after Stop and within 250 ms of the worker deadline.
+    for limit in (6000, 250):
+        refused = refusal(limit)
         if limit == 6000 and stop_at is not None:
             # Allow for opening the native menu, then measure completion on
             # the same worker clock as the final detach.
@@ -217,12 +222,10 @@ def last_detach(env, client, stop_at=None):
                 max(0, stop_at - (refused["at"] - detached[0]["at"]) / 1000 - 0.5)
             )
             ui(env, client, "native-stop")
-            refused = client.call(
-                "start", secrets.token_hex(32), error="profile_cooling_down"
-            )
+            refused = refusal(limit)
             elapsed = (refused["at"] - detached[0]["at"]) / 1000
             require(abs(elapsed - stop_at) < 0.4, "native Stop outside target interval")
-            print(client.alias, "lingering Stop completed at", round(elapsed, 3), "s")
+            print(client.alias, "lingering Stop upper bound", round(elapsed, 3), "s")
         time.sleep(max(0, refused["delay"] / 1000 - 0.25))
     time.sleep(0.35)
     for proof in [b, pending]:

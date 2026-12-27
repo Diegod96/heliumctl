@@ -57,6 +57,28 @@ class CooldownTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "invalid cooldown"):
                 self.reset(short)
 
+    def test_reject_inconsistent_retry_immediately_after_stop(self):
+        worker = Worker(6000)
+
+        def call(op, *args, **kwargs):
+            reply = worker.call(op, *args, **kwargs)
+            if (
+                kwargs.get("error") == "profile_cooling_down"
+                and worker.now == worker.until - 2000
+            ):
+                reply["delay"] = 5000
+            return reply
+
+        client = Mock(alias="A", events=worker.events, responses=(), call=call)
+        with (
+            patch.object(trials, "request"),
+            patch.object(trials, "time") as clock,
+            patch.object(trials, "ui", side_effect=lambda *_: worker.sleep(0.5)),
+        ):
+            clock.sleep = worker.sleep
+            with self.assertRaisesRegex(RuntimeError, "invalid cooldown"):
+                trials.last_detach(Mock(), client, 4)
+
     @patch("builtins.print", Mock())
     def test_lingering_warning_must_clear_before_fresh_consent(self):
         for target, warning, duration in [

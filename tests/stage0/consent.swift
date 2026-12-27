@@ -170,15 +170,35 @@ func buttons(_ elements: [AXUIElement], _ title: String) -> [AXUIElement] {
     ["AXButton", "AXMenuButton", "AXPopUpButton"].contains(role($0)) && label($0).contains(title)
   }
 }
+let stopTitle = "Stop heliumctl test from debugging your browser"
 if op == "warning" {
+  func toolbarLabels(_ e: AXUIElement, depth: Int = 0) -> [String] {
+    let kind = role(e)
+    require(!kind.isEmpty && depth < 28, "incomplete toolbar")
+    if ["AXButton", "AXMenuButton", "AXPopUpButton"].contains(kind) {
+      let names = label(e)
+      require(!names.isEmpty, "unreadable toolbar control")
+      return names
+    }
+    var count: CFIndex = 0
+    require(
+      AXUIElementGetAttributeValueCount(e, kAXChildrenAttribute as CFString, &count) == .success,
+      "cannot count toolbar children")
+    if count == 0 { return [] }
+    let children = attr(e, "AXChildren") as? [AXUIElement] ?? []
+    require(children.count == count, "incomplete toolbar children")
+    return children.flatMap { toolbarLabels($0, depth: depth + 1) }
+  }
+  let toolbar = unique(native.filter { role($0) == "AXToolbar" }, "missing or ambiguous toolbar")
+  let names = toolbarLabels(toolbar)
   require(
-    buttons(native, "Extensions").count == 1
+    names.contains("Extensions") && names.contains("Reload")
       && native.contains {
         role($0) == "AXWebArea"
           && (attr($0, "AXURL") as? URL)?.absoluteString == origin + "/" + marker + "/guard"
       },
     "cannot verify test toolbar")
-  print(buttons(native, "Debugging started").count)
+  print(names.contains("Debugging started") || !buttons(native, stopTitle).isEmpty ? 1 : 0)
   exit(0)
 }
 require(["Allow", "Deny", "Stop", "native-stop", "reload"].contains(op), "unknown request")
@@ -219,7 +239,7 @@ if op == "reload" {
   exit(0)
 }
 if op == "native-stop" {
-  let title = "Stop heliumctl test from debugging your browser"
+  let title = stopTitle
   if buttons(tree(win), title).isEmpty {
     press(unique(buttons(tree(win), "Debugging started"), "no debugger warning"))
     Thread.sleep(forTimeInterval: 0.2)

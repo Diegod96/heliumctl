@@ -310,6 +310,7 @@ def main():
             "inspect",
             "smoke",
             "matrix",
+            "minimized",
             "concurrent",
             "reset",
             "lingering",
@@ -331,8 +332,11 @@ def main():
                 for stop_at in [1, 4] * 5:
                     for client in env.clients.values():
                         trials.last_detach(env, client, stop_at)
-            elif suite == "matrix":
-                for state in ["visible"] * 4 + ["covered"] * 4 + ["minimized"] * 2:
+            elif suite in ("matrix", "minimized"):
+                states = ["minimized"] * 2
+                if suite == "matrix":
+                    states = ["visible"] * 4 + ["covered"] * 4 + states
+                for state in states:
                     for client in env.clients.values():
                         trials.background(env, client, state)
             else:
