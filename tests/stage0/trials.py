@@ -4,6 +4,7 @@ import base64
 import math
 import secrets
 import subprocess as sp
+import tempfile
 import time
 from pathlib import Path
 
@@ -158,21 +159,122 @@ def background_trial(env, client, proof, state, cover):
 
 
 def concurrent(env, client):
-    a, b = request(env, client), request(env, client)
-    runs = [env.site.new(client.alias) for _ in range(2)]
-    tabs = [
-        client.call("open", p, run=r, page="start")["tabId"]
-        for p, r in zip([a, b], runs)
-    ]
-    for n, proof in enumerate([a, b]):
-        ref = client.call("snapshot", proof)["ref"]
-        other = [b, a][n]
-        for op in ("snapshot", "capture", "close", "click"):
-            client.call(op, other, tab=tabs[n], ref=ref, error="unowned")
-        client.call("click", other, ref=ref, error="stale_ref")
-    for n, proof in enumerate([a, b]):
-        require(runs[n] in client.call("snapshot", proof)["text"], "cross-read")
-        client.call("close", proof)
+    """Two proofs in one profile, sharing its native host and displayed alias."""
+    with tempfile.TemporaryDirectory(dir=env.root) as folder:
+        files = [Path(folder, name) for name in ("first", "second")]
+        for file in files:
+            file.touch(0o600)
+            file.write_text(request(env, client))
+
+        def send(n, op, **args):
+            return client.send(op, files[n].read_text(), **args)
+
+        def refused(ticket, error):
+            reply = client.result(ticket, error)
+            require(
+                set(reply) == {"request", "error", "delay", "at", "until"}
+                and reply["delay"] == max(0, math.ceil(reply["until"] - reply["at"])),
+                "refusal carried data",
+            )
+
+        def both_refused(op, args, error):
+            # Send both before reading either reply.
+            for ticket in [send(n, op, **args[n]) for n in (0, 1)]:
+                refused(ticket, error)
+
+        def read(ticket, n, page):
+            shown = client.result(ticket)
+            text = shown["text"]
+            require(
+                f"{runs[n]} {env.site.runs[runs[n]]}" in text
+                and runs[1 - n] not in text
+                and env.site.runs[runs[1 - n]] not in text
+                and ("Receipt" in text) == (page == "receipt"),
+                "cross-read",
+            )
+            return shown
+
+        def read_both(page):
+            sent = [send(n, "snapshot") for n in (0, 1)]
+            return [read(ticket, n, page) for n, ticket in enumerate(sent)]
+
+        def undisturbed(owned):
+            now = baseline(env)
+            seen, known = now[client.alias]["tabs"], before[client.alias]["tabs"]
+            added = {t["id"]: t["active"] for t in seen if t not in known}
+            now[client.alias]["tabs"] = [t for t in seen if t in known]
+            require(
+                added == dict.fromkeys(owned, False)
+                and now == before
+                and ui(env, client, "focus") == focus,
+                "bystander changed",
+            )
+
+        runs = [env.site.new(client.alias) for _ in files]
+        before, counts = baseline(env), env.site.snapshot()
+        focus = ui(env, client, "focus")
+        client.events.clear()
+
+        tab = client.result(send(0, "open", run=runs[0], page="start"))["tabId"]
+        # The second session has no tab yet and tries to claim the first one's.
+        refused(send(1, "open", tab=tab, run=runs[0], page="start"), "unowned")
+        opened = send(1, "open", run=runs[1], page="start")
+        read(send(0, "snapshot"), 0, "start")
+        tabs = [tab, client.result(opened)["tabId"]]
+
+        refs = [s["ref"] for s in read_both("start")]
+        require(
+            all(refs) and refs[0] != refs[1] and tabs[0] != tabs[1],
+            "shared tab or reference",
+        )
+        for op in ("snapshot", "capture", "close"):
+            both_refused(op, [{"tab": tabs[n]} for n in (1, 0)], "unowned")
+        for held in (refs, refs[::-1]):
+            args = [{"tab": tabs[1 - n], "ref": held[n]} for n in (0, 1)]
+            both_refused("click", args, "unowned")
+        args = [{"tab": tabs[n], "ref": refs[1 - n]} for n in (0, 1)]
+        both_refused("click", args, "stale_ref")
+        both_refused("click", [{"ref": refs[n]} for n in (1, 0)], "stale_ref")
+
+        # Identical links would hide swapped input if both were pressed at once.
+        # Start the second click once the first one's effect is known.
+        clicks = [send(0, "click", ref=refs[0])]
+        for _ in range(500):
+            hits = env.site.snapshot() - counts
+            if any(hits[run, "receipt"] for run in runs):
+                break
+            time.sleep(0.01)
+        require([hits[run, "receipt"] for run in runs] == [1, 0], "wrong click target")
+        clicks.append(send(1, "click", ref=refs[1]))
+        for ticket in clicks:
+            clicked = client.result(ticket)
+            require(
+                any(e.get("tabId") == tabs[1] for e in client.events),
+                "clicks did not overlap",
+            )
+            require(clicked["exit"] == 0 and clicked["navigated"], "missing navigation")
+        read_both("receipt")
+        undisturbed(tabs)
+
+        closing, peer = send(0, "close"), send(1, "snapshot")
+        require(client.result(closing)["closed"] == tabs[0], "wrong close")
+        read(peer, 1, "receipt")
+        undisturbed(tabs[1:])
+        refused(send(0, "close", tab=tabs[1]), "tab_closed")
+        require(client.result(send(1, "close"))["closed"] == tabs[1], "wrong close")
+        both_refused("snapshot", ({}, {}), "tab_closed")
+
+        undisturbed([])
+        require(
+            env.site.snapshot() - counts
+            == {(run, page): 1 for run in runs for page in ("start", "receipt")},
+            "wrong effects",
+        )
+        require(
+            [(e["type"], e["tabId"]) for e in client.events if e["event"] == "dispatch"]
+            == [(t, tab) for tab in tabs for t in ("mousePressed", "mouseReleased")],
+            "wrong dispatch count or target",
+        )
     print(client.alias, "concurrent ownership trial passed")
 
 
