@@ -289,6 +289,22 @@ class RunTests(unittest.TestCase):
             )
         self.assertIn("canceled_by_user", str(output.call_args))
 
+    def test_a_late_event_while_b_fails_is_reported(self):
+        def observe(env, client):
+            if client.alias == "A":
+                return []
+            env.clients["A"].events.append(
+                {"event": "detach", "reason": "canceled_by_user"}
+            )
+            raise RuntimeError("frame missing")
+
+        with (
+            patch("builtins.print") as output,
+            self.assertRaisesRegex(RuntimeError, "frame missing"),
+        ):
+            self.rounds(side_effect=observe)
+        self.assertIn("canceled_by_user", str(output.call_args))
+
     def test_event_read_during_cleanup_fails_the_round(self):
         with self.assertRaisesRegex(RuntimeError, "B events.*canceled_by_user"):
             self.rounds(late=[{"event": "detach", "reason": "canceled_by_user"}])

@@ -157,20 +157,22 @@ def main():
     for n in range(count):
         with Site() as site:
             env = Environment(site)
+            seen = []
             try:
                 env.prepare()
                 add_frame(env)
                 env.registration.write_text(json.dumps(env.manifest))
                 env.launch()
-                seen = [(c, frame_trial(env, c)) for c in env.clients.values()]
+                for client in env.clients.values():
+                    seen.append((client, frame_trial(env, client)))
             finally:
-                offsets = [(c, len(c.events)) for c in env.clients.values()]
+                offsets = {c.alias: len(events) for c, events in seen}
                 try:
                     env.cleanup()
                 finally:
-                    for client, offset in offsets:
-                        if late := client.events[offset:]:
-                            print(client.alias, "events during cleanup", json.dumps(late))
+                    for client in env.clients.values():
+                        if late := client.events[offsets.get(client.alias, 0):]:
+                            print(client.alias, "unconfirmed events", json.dumps(late))
         # Cleanup's inventory check also reads any event that arrived late.
         for client, earlier in seen:
             unchanged(client, earlier)

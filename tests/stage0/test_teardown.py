@@ -85,7 +85,10 @@ function boot() {
       attach: async ({ tabId }) => void attached.add(tabId),
       detach: async ({ tabId }) => {
         if (fault === "detach fails") throw new Error("not detached");
-        if (fault === "slow detach") await new Promise((done) => (confirm = done));
+        if (fault === "slow detach") await new Promise((done) => {
+          const due = now + 5800;
+          confirm = () => { if (now >= due) done(); };
+        });
         attached.delete(tabId);
         if (fault === "detach event") emit("detach", { tabId }, "canceled_by_user");
         if (fault === "warning stays") bar = true;
@@ -351,12 +354,12 @@ class TeardownTests(unittest.TestCase):
 
     def test_a_late_detach_confirmation_starts_a_full_hold(self):
         ends = []
-        for fault in (None, "slow detach"):  # Confirmed 5.75 s after Stop.
+        for fault in (None, "slow detach"):  # Confirmed 5.8 s after Stop.
             self.setUp()
             self.attempt(self.one("detach"), fault=fault)
             ends.append(self.now)
             self.doCleanups()
-        self.assertAlmostEqual(ends[1] - ends[0], 5.75, delta=0.1)
+        self.assertAlmostEqual(ends[1] - ends[0], 5.8, delta=0.1)
 
     def test_an_unanswered_request_must_really_be_pending(self):
         active = [
@@ -368,13 +371,14 @@ class TeardownTests(unittest.TestCase):
     def test_failed_replacement_blocks_cleanup(self):
         for fault, reason in (
             ("disabled", "timed out"),
+            ("reload ignored", "timed out"),
             ("new install", "wrong replacement"),
         ):
             with self.subTest(fault):
                 self.setUp()
                 with self.assertRaisesRegex(Exception, reason):
                     self.attempt(self.one("restart"), fault=fault)
-                with self.assertRaises((OSError, EOFError)):
+                with self.assertRaisesRegex(RuntimeError, "unknown test inventory"):
                     self.cleanup()
                 self.assertFalse(self.stopped)
                 self.doCleanups()

@@ -54,7 +54,7 @@ def no_connection(env):
 def refused(env, client, old):
     for proof, reason in old.items():
         # A valid target, so only the revoked proof can be the cause.
-        target = dict(run=env.site.new(client.alias), page="start")
+        target = {"run": env.site.new(client.alias), "page": "start"}
         reply = client.call("open", proof, error=reason, **target)
     return reply
 
@@ -83,9 +83,17 @@ def finish_hold(env, client, old, floor, stopped=None):
         return reply["delay"] / 1000
 
     delay = cooling()
-    for attempt in range(2):  # A detach confirmed after a refusal moves the deadline.
-        time.sleep(max(0, delay - 0.25))
-        delay = cooling(final=attempt == 1)
+    time.sleep(max(0, delay - 0.25))
+    if stopped is not None:
+        # An in-flight detach still blocks grants. Its confirmation starts a new hold.
+        stop_trials.eventually(
+            lambda: client.call("status", stopped).get("detachedAt") is not None,
+            "no full hold after confirmed detach",
+        )
+    delay = cooling(final=True)
+    if delay > 0.5:
+        time.sleep(delay - 0.25)
+        delay = cooling(final=True)
     last = time.monotonic()
     require(delay <= 0.5, "hold still far from its end")
     time.sleep(delay + 0.1)
@@ -101,14 +109,17 @@ def replace(env, client):
     env.verify()
     require(developer_mode(env, client.alias), "reload needs developer mode")
     no_connection(env)
-    ticket = client.send("restart")
+    # Even a timeout may leave the old port responsive. Exclude it from the
+    # inventory quorum until a replacement has been independently verified.
+    del env.clients[client.alias]
     try:
-        reply = client.receive_reply(ticket)
+        reply = client.receive_reply(client.send("restart"))
     except EOFError:
         pass
     else:
         raise RuntimeError(f"restart refused: {reply}")
-    # Until the replacement is verified, cleanup sees the dead client and preserves all.
+    finally:
+        client.sock.close()
     sock, _ = env.listener.accept()
     try:
         env.verify()
@@ -121,7 +132,6 @@ def replace(env, client):
     except Exception:
         sock.close()
         raise
-    client.sock.close()
     env.clients[client.alias] = new
     return new
 
