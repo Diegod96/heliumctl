@@ -140,21 +140,33 @@ def concurrent(env, client):
         def send(n, op, **args):
             return client.send(op, files[n].read_text(), **args)
 
-        def both(op, args=({}, {}), error=None):
-            # Send both before reading either reply.
-            sent = [send(n, op, **args[n]) for n in (0, 1)]
-            return [client.result(ticket, error) for ticket in sent]
+        def refused(ticket, error):
+            reply = client.result(ticket, error)
+            require(
+                set(reply) == {"request", "error", "delay", "at", "until"},
+                "refusal carried data",
+            )
 
-        def read(page):
-            shown = both("snapshot")
-            for n, text in enumerate(s["text"] for s in shown):
-                require(
-                    f"{runs[n]} {env.site.runs[runs[n]]}" in text
-                    and runs[1 - n] not in text
-                    and ("Receipt" in text) == (page == "receipt"),
-                    "cross-read",
-                )
+        def both_refused(op, args, error):
+            # Send both before reading either reply.
+            for ticket in [send(n, op, **args[n]) for n in (0, 1)]:
+                refused(ticket, error)
+
+        def read(ticket, n, page):
+            shown = client.result(ticket)
+            text = shown["text"]
+            require(
+                f"{runs[n]} {env.site.runs[runs[n]]}" in text
+                and runs[1 - n] not in text
+                and env.site.runs[runs[1 - n]] not in text
+                and ("Receipt" in text) == (page == "receipt"),
+                "cross-read",
+            )
             return shown
+
+        def read_both(page):
+            sent = [send(n, "snapshot") for n in (0, 1)]
+            return [read(ticket, n, page) for n, ticket in enumerate(sent)]
 
         runs = [env.site.new(client.alias) for _ in files]
         before, counts = baseline(env), env.site.snapshot()
@@ -163,32 +175,40 @@ def concurrent(env, client):
 
         tab = client.result(send(0, "open", run=runs[0], page="start"))["tabId"]
         # The second session has no tab yet and tries to claim the first one's.
-        claim = send(1, "open", tab=tab, run=runs[1], page="start")
-        client.result(claim, "unowned")
+        refused(send(1, "open", tab=tab, run=runs[0], page="start"), "unowned")
         opened = send(1, "open", run=runs[1], page="start")
-        client.result(send(0, "snapshot"))
+        read(send(0, "snapshot"), 0, "start")
         tabs = [tab, client.result(opened)["tabId"]]
 
-        refs = [s["ref"] for s in read("start")]
+        refs = [s["ref"] for s in read_both("start")]
         require(
             all(refs) and refs[0] != refs[1] and tabs[0] != tabs[1],
             "shared tab or reference",
         )
-        foreign = [{"tab": tabs[n], "ref": refs[n]} for n in (1, 0)]
-        for op in ("snapshot", "capture", "close", "click"):
-            both(op, foreign, "unowned")
-        both("click", [{"ref": refs[n]} for n in (1, 0)], "stale_ref")
+        for op in ("snapshot", "capture", "close"):
+            both_refused(op, [{"tab": tabs[n]} for n in (1, 0)], "unowned")
+        for held in (refs, refs[::-1]):
+            args = [{"tab": tabs[1 - n], "ref": held[n]} for n in (0, 1)]
+            both_refused("click", args, "unowned")
+        both_refused("click", [{"ref": refs[n]} for n in (1, 0)], "stale_ref")
 
-        clicked = both("click", [{"ref": ref} for ref in refs])
-        require(
-            all(c["exit"] == 0 and c["navigated"] for c in clicked),
-            "missing navigation",
-        )
-        read("receipt")
+        # Identical links would hide swapped input if both were pressed at once.
+        # Start the second click once the first one's effect is known.
+        clicks = [send(0, "click", ref=refs[0])]
+        for _ in range(500):
+            hits = env.site.snapshot() - counts
+            if any(hits[run, "receipt"] for run in runs):
+                break
+            time.sleep(0.01)
+        require([hits[run, "receipt"] for run in runs] == [1, 0], "wrong click target")
+        clicks.append(send(1, "click", ref=refs[1]))
+        for clicked in [client.result(ticket) for ticket in clicks]:
+            require(clicked["exit"] == 0 and clicked["navigated"], "missing navigation")
+        read_both("receipt")
         now = baseline(env)
-        own = [t for t in now[client.alias]["tabs"] if t["id"] in tabs]
-        for t in own:
-            now[client.alias]["tabs"].remove(t)
+        seen = now[client.alias]["tabs"]
+        own = [t for t in seen if t["id"] in tabs]
+        now[client.alias]["tabs"] = [t for t in seen if t not in own]
         require(
             len(own) == 2 and not any(t["active"] for t in own) and now == before,
             "bystander changed",
@@ -196,10 +216,10 @@ def concurrent(env, client):
 
         closing, peer = send(0, "close"), send(1, "snapshot")
         require(client.result(closing)["closed"] == tabs[0], "wrong close")
-        require(runs[1] in client.result(peer)["text"], "cross-read")
-        client.result(send(0, "close", tab=tabs[1]), "tab_closed")
+        read(peer, 1, "receipt")
+        refused(send(0, "close", tab=tabs[1]), "tab_closed")
         require(client.result(send(1, "close"))["closed"] == tabs[1], "wrong close")
-        both("snapshot", error="tab_closed")
+        both_refused("snapshot", ({}, {}), "tab_closed")
 
         require(
             baseline(env) == before and ui(env, client, "focus") == focus,
@@ -210,15 +230,9 @@ def concurrent(env, client):
             == {(run, page): 1 for run in runs for page in ("start", "receipt")},
             "wrong effects",
         )
-        # Clicks on different tabs may interleave. Each tab keeps its own order.
-        dispatches = [e for e in client.events if e["event"] == "dispatch"]
         require(
-            len(dispatches) == 4
-            and all(
-                [e["type"] for e in dispatches if e["tabId"] == tab]
-                == ["mousePressed", "mouseReleased"]
-                for tab in tabs
-            ),
+            [(e["type"], e["tabId"]) for e in client.events if e["event"] == "dispatch"]
+            == [(t, tab) for tab in tabs for t in ("mousePressed", "mouseReleased")],
             "wrong dispatch count or target",
         )
     print(client.alias, "concurrent ownership trial passed")

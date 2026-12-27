@@ -112,7 +112,7 @@ class ConcurrentTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.root)
         self.site = Site().__enter__()
         self.addCleanup(self.site.__exit__)
-        self.overlaps, self.proofs = set(), {}
+        self.overlaps, self.served, self.proofs = [], {}, {}
         self.worker = (Path(__file__).parent / "dist/worker.js").read_text()
 
     def ui(self, env, client, action, code="-"):
@@ -124,26 +124,27 @@ class ConcurrentTests(unittest.TestCase):
         send, result, waiting = client.send, client.result, {}
 
         def sending(op, *args, **kwargs):
-            self.overlaps.update((other, op) for other in waiting.values())
             if op == "click":
                 files = [f for f in self.root.rglob("*") if f.is_file()]
                 self.proofs = {f.read_text(): f.stat().st_mode & 0o777 for f in files}
             ticket = send(op, *args, **kwargs)
+            self.overlaps += [(other, ticket) for other in waiting]
             waiting[ticket] = op
             return ticket
 
         def receiving(ticket, error=None):
-            waiting.pop(ticket)
-            return result(ticket, error)
+            op, reply = waiting.pop(ticket), result(ticket, error)
+            if not error:
+                self.served[ticket] = op
+            return reply
 
         client.send, client.result = sending, receiving
 
-    def trial(self, old="", new="", bystander=lambda op: {"delay": 0}):
-        self.assertIn(old, self.worker)
+    def trial(self, bystander=lambda op: {"delay": 0}):
         site, sleep = self.site, time.sleep
         config = {"origin": site.origin, "guards": {}, "host": "unused"}
         config["guards"]["A"] = f"{site.origin}/{site.new('A')}/guard"
-        script = json.dumps([self.worker.replace(old, new), config])
+        script = json.dumps([self.worker, config])
         ours, theirs = socket.socketpair()
         self.addCleanup(ours.close)
         with theirs:
@@ -157,7 +158,7 @@ class ConcurrentTests(unittest.TestCase):
         clients = {"A": client, "B": Mock(call=bystander)}
         env = Mock(site=site, root=self.root, clients=clients)
         with patch.object(trials, "ui", self.ui), patch.object(trials, "time") as clock:
-            clock.sleep = lambda seconds: sleep(seconds / 100)
+            clock.sleep = lambda seconds: sleep(max(seconds / 100, 0.001))
             trials.concurrent(env, client)
 
     @patch("builtins.print", Mock())  # No live trial ran.
@@ -165,14 +166,23 @@ class ConcurrentTests(unittest.TestCase):
         self.trial()
         self.assertEqual(list(self.proofs.values()), [0o600, 0o600])
         self.assertEqual(list(self.root.iterdir()), [])
+        served = {(self.served.get(a), self.served.get(b)) for a, b in self.overlaps}
         for pair in ("open snapshot", "click click", "close snapshot"):
-            self.assertIn(tuple(pair.split()), self.overlaps)
+            self.assertIn(tuple(pair.split()), served)
 
     def test_broken_isolation_fails_the_trial(self):
+        source = self.worker
         owned = "m.tab !== undefined && m.tab !== s.tab"
         for old, new, reason in (
             (owned, owned + " && s.tab", "expected unowned, got None"),
             (owned, owned + " && !s.tab", "expected unowned, got None"),
+            (owned, owned + " && m.ref !== s.ref", "expected unowned, got None"),
+            ("error: err.message", "error: err.message, text: 1", "carried data"),
+            (
+                "{ tabId: s.tab }, method",
+                "{ tabId: /^Input/.test(method) ? 5 - s.tab : s.tab }, method",
+                "wrong click target",
+            ),
             ("m.ref !== s.ref", "false", "expected stale_ref, got None"),
             ("{ tabId: s.tab }, method", "{ tabId: 2 }, method", "cross-read"),
             (
@@ -183,7 +193,9 @@ class ConcurrentTests(unittest.TestCase):
             ("if (!attached.size)", "if (true)", "got profile_reset"),
         ):
             with self.subTest(new), self.assertRaisesRegex(RuntimeError, reason):
-                self.trial(old, new)
+                self.assertEqual(source.count(old), 1)
+                self.worker = source.replace(old, new)
+                self.trial()
 
     def test_change_in_the_other_profile_fails_the_trial(self):
         calls = iter(range(9))
