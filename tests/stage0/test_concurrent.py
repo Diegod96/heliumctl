@@ -101,6 +101,7 @@ pid.writeInt32LE(process.pid);
 process.stdout.write(pid);
 require("node:vm").runInNewContext(source, {
   chrome, config, crypto, importScripts() {}, performance: { now },
+  clearTimeout, setInterval, clearInterval,
   setTimeout: (fn, ms) => setTimeout(fn, ms === 500 ? ms : ms / 100),
 });
 """
