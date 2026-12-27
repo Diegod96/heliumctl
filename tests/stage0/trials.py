@@ -143,7 +143,8 @@ def concurrent(env, client):
         def refused(ticket, error):
             reply = client.result(ticket, error)
             require(
-                set(reply) == {"request", "error", "delay", "at", "until"},
+                set(reply) == {"request", "error", "delay", "at", "until"}
+                and reply["delay"] == max(0, math.ceil(reply["until"] - reply["at"])),
                 "refusal carried data",
             )
 
@@ -218,6 +219,10 @@ def concurrent(env, client):
         clicks.append(send(1, "click", ref=refs[1]))
         for ticket in clicks:
             clicked = client.result(ticket)
+            require(
+                any(e.get("tabId") == tabs[1] for e in client.events),
+                "clicks did not overlap",
+            )
             require(clicked["exit"] == 0 and clicked["navigated"], "missing navigation")
         read_both("receipt")
         undisturbed(tabs)

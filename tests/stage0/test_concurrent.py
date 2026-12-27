@@ -14,11 +14,11 @@ import trials
 from fixture import Site
 from run import Client
 
-# Pages come from the real fixture. Fake time runs 100 times faster.
+# Pages come from the real fixture. Fake time runs 100 times faster, except for the
+# half second a click waits after its input. The other click must start in that time.
 BROWSER = r"""
 const [source, config] = JSON.parse(process.argv[1]);
 const on = (key) => ({ addListener: (fn) => (on[key] = fn) });
-const frame = (id) => ({ frame: { id: "main" + id } });
 let last = 1, input = Buffer.alloc(0);
 let tabs = [{ id: 1, active: true, windowId: 5, url: config.guards.A }];
 const get = async (id) => ({ ...tabs.find((t) => t.id === id) });
@@ -44,7 +44,7 @@ async function sendCommand({ tabId }, method, { type }) {
   return {
     nodes: [node("StaticText", tab.html), ...link],
     model: { content: [0, 0, 2, 0, 2, 2, 0, 2] },
-    frameTree: frame(tabId), frameId: "main" + tabId, backendNodeId: 3, data: "",
+    frameTree: { frame: { id: "main" + tabId } }, frameId: "main" + tabId, backendNodeId: 3, data: "",
   };
 }
 const url = "popup.html", sender = { id: "test", url };
@@ -101,7 +101,7 @@ pid.writeInt32LE(process.pid);
 process.stdout.write(pid);
 require("node:vm").runInNewContext(source, {
   chrome, config, crypto, importScripts() {}, performance: { now },
-  setTimeout: (fn, ms) => setTimeout(fn, ms / 100),
+  setTimeout: (fn, ms) => setTimeout(fn, ms === 500 ? ms : ms / 100),
 });
 """
 
@@ -185,6 +185,17 @@ class ConcurrentTests(unittest.TestCase):
                 owned + ' && (m.op !== "click" || m.ref !== s.ref)',
                 "expected unowned, got None",
             ),
+            (
+                "at, until }",
+                "at, until: leases.get(m.tab)?.ref ?? until }",
+                "unsupported operand",
+            ),
+            (
+                "queue: Promise.resolve()",
+                "get queue() { return (this.constructor.q ??= Promise.resolve()); },"
+                "set queue(q) { this.constructor.q = q; }",
+                "clicks did not overlap",
+            ),
             ("delay: retry(at)", "delay: retry(at), text: 1", "carried data"),
             (
                 "{ tabId: s.tab }, method",
@@ -214,12 +225,13 @@ class ConcurrentTests(unittest.TestCase):
             ),
             ("if (!attached.size)", "if (true)", "got profile_reset"),
         ):
-            with self.subTest(new), self.assertRaisesRegex(RuntimeError, reason):
+            with self.subTest(new), self.assertRaisesRegex(
+                (RuntimeError, TypeError), reason
+            ):
                 self.assertEqual(source.count(old), 1)
                 self.worker = source.replace(old, new)
                 self.trial()
 
     def test_change_in_the_other_profile_fails_the_trial(self):
-        calls = iter(range(9))
         with self.assertRaisesRegex(RuntimeError, "bystander changed"):
-            self.trial(bystander=lambda op: {"delay": 0, "tabs": next(calls)})
+            self.trial(bystander=lambda op: {"delay": 0, "tabs": object()})
