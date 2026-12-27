@@ -14,6 +14,7 @@ Run only on a Mac with stock Helium in /Applications. The driver starts its own 
 - `python3 run.py matrix` alternates profiles for eight visible, eight covered and four minimized trials. A separate process covers the test window during covered trials. The driver checks its position and stacking order, then removes the cover. A window moved to the Stage Manager strip may still report normal. The driver stops if it cannot confirm minimization.
 - `python3 run.py concurrent` attempts cross-session operations on two tabs.
 - `python3 run.py reset` checks outstanding sessions after the last attached tab closes.
+- `python3 run.py lingering` repeats that check ten times per profile. It presses the lingering native Stop control around one and four seconds after the last detach and verifies the warning disappears before a fresh approval.
 
 The interactive checks require an unlocked desktop with Accessibility available to the Swift runner. The runner only presses controls after matching the isolated process, foreground marker and expected approval details. No grant is sent through the native host.
 

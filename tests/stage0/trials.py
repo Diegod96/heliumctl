@@ -176,7 +176,7 @@ def concurrent(env, client):
     print(client.alias, "concurrent ownership trial passed")
 
 
-def last_detach(env, client):
+def last_detach(env, client, stop_at=None):
     a, b = request(env, client), request(env, client)
     client.events.clear()
     tab = client.call("open", a, run=env.site.new(client.alias), page="start")["tabId"]
@@ -196,6 +196,8 @@ def last_detach(env, client):
         [(e["tabId"], e["reason"]) for e in detached] == [(tab, "target_closed")],
         "unconfirmed final detach",
     )
+    if stop_at is not None:
+        require(stop_at in (1, 4), "unexpected Stop timing")
     # Probe at once, then within 250 ms of the deadline, all on the worker's clock.
     for limit in (6000, 250):
         refused = client.call(
@@ -208,11 +210,26 @@ def last_detach(env, client):
             and math.ceil(refused["until"] - refused["at"]) == refused["delay"],
             "invalid cooldown",
         )
+        if limit == 6000 and stop_at is not None:
+            # Allow for opening the native menu, then measure completion on
+            # the same worker clock as the final detach.
+            time.sleep(
+                max(0, stop_at - (refused["at"] - detached[0]["at"]) / 1000 - 0.5)
+            )
+            ui(env, client, "native-stop")
+            refused = client.call(
+                "start", secrets.token_hex(32), error="profile_cooling_down"
+            )
+            elapsed = (refused["at"] - detached[0]["at"]) / 1000
+            require(abs(elapsed - stop_at) < 0.4, "native Stop outside target interval")
+            print(client.alias, "lingering Stop completed at", round(elapsed, 3), "s")
         time.sleep(max(0, refused["delay"] / 1000 - 0.25))
     time.sleep(0.35)
     for proof in [b, pending]:
         expired = client.call("open", proof, error="profile_reset")
         require(expired["delay"] == 0, "hold still active")
+    if stop_at is not None:
+        require(ui(env, client, "warning") == "0", "debugger warning still present")
     fresh = request(env, client)
     client.call("stop", fresh)
     print(client.alias, "pending wait reset and fresh approval")

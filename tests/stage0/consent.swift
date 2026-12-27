@@ -141,14 +141,21 @@ if op == "focus" {
       else { return false }
       return frame.contains(target) && row["kCGWindowAlpha"] as? Double == 1
     }
+    let targets = matching.filter {
+      $0["kCGWindowOwnerPID"] as? pid_t == pid
+        && $0["kCGWindowName"] as? String == "heliumctl " + marker
+    }
     require(
-      matching.first?["kCGWindowOwnerPID"] as? pid_t == cover
-        && matching.contains { $0["kCGWindowOwnerPID"] as? pid_t == pid }, "test window not covered"
-    )
+      matching.first?["kCGWindowOwnerPID"] as? pid_t == cover && targets.count == 1,
+      "cannot confirm cover over the selected profile")
   }
-  print(
-    NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1,
-    attr(win, "AXMain") as? Bool ?? false, attr(win, "AXMinimized") as? Bool ?? false)
+  guard let front = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+    let main = attr(win, "AXMain") as? Bool, let minimized = attr(win, "AXMinimized") as? Bool
+  else {
+    require(false, "missing focus evidence")
+    exit(1)
+  }
+  print(front, main, minimized)
   exit(0)
 }
 let native = tree(win)
@@ -164,6 +171,13 @@ func buttons(_ elements: [AXUIElement], _ title: String) -> [AXUIElement] {
   }
 }
 if op == "warning" {
+  require(
+    buttons(native, "Extensions").count == 1
+      && native.contains {
+        role($0) == "AXWebArea"
+          && (attr($0, "AXURL") as? URL)?.absoluteString == origin + "/" + marker + "/guard"
+      },
+    "cannot verify test toolbar")
   print(buttons(native, "Debugging started").count)
   exit(0)
 }
@@ -225,11 +239,13 @@ if pinned.isEmpty {
   press(unique(pinned, "ambiguous extension action"))
 }
 Thread.sleep(forTimeInterval: 0.6)
-let popup = unique(
+func verifiedPopups() -> [AXUIElement] {
   tree(win).filter {
     role($0) == "AXWebArea"
       && (attr($0, "AXURL") as? URL)?.absoluteString == "chrome-extension://" + ext + "/popup.html"
-  }, "missing verified approval popup")
+  }
+}
+let popup = unique(verifiedPopups(), "missing verified approval popup")
 let rows = (attr(popup, "AXChildren") as? [AXUIElement] ?? []).flatMap { tree($0) }
 let codeElement = unique(
   rows.filter { role($0) == "AXStaticText" && label($0).contains(alias + " • " + code) },
@@ -250,10 +266,12 @@ for _ in 0..<6 {
       AXUIElementSetAttributeValue(button, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         == .success, "focus failed")
     Thread.sleep(forTimeInterval: 0.12)
-    require(attr(button, "AXFocused") as? Bool == true, "button not focused")
+    require(
+      verifiedPopups() == [popup] && attr(button, "AXFocused") as? Bool == true,
+      "button not focused")
     key(49)
     Thread.sleep(forTimeInterval: 0.4)
-    key(53)
+    if verifiedPopups() == [popup] { key(53) }
     Thread.sleep(forTimeInterval: 0.2)
     exit(0)
   }

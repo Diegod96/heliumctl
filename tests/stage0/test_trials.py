@@ -56,3 +56,46 @@ class CooldownTests(unittest.TestCase):
         for short in (5999, 5999.9):
             with self.assertRaisesRegex(RuntimeError, "invalid cooldown"):
                 self.reset(short)
+
+    @patch("builtins.print", Mock())
+    def test_lingering_warning_must_clear_before_fresh_consent(self):
+        for target, warning, duration in [
+            (1, "0", 0.5),
+            (4, "0", 0.5),
+            (1, "1", 0.5),
+            (4, "0", 1.0),
+        ]:
+            worker = Worker(6000)
+            client = Mock(
+                alias="A", events=worker.events, responses=(), call=worker.call
+            )
+
+            def ui(
+                env,
+                client,
+                operation,
+                worker=worker,
+                duration=duration,
+                warning=warning,
+            ):
+                if operation == "native-stop":
+                    worker.sleep(duration)
+                else:
+                    self.assertEqual(operation, "warning")
+                    return warning
+
+            with (
+                patch.object(trials, "request") as request,
+                patch.object(trials, "time") as clock,
+                patch.object(trials, "ui", ui),
+            ):
+                clock.sleep = worker.sleep
+                if warning == "0" and duration == 0.5:
+                    trials.last_detach(Mock(), client, target)
+                    self.assertEqual(request.call_count, 3)
+                else:
+                    with self.assertRaisesRegex(
+                        RuntimeError, "warning still present|outside target interval"
+                    ):
+                        trials.last_detach(Mock(), client, target)
+                    self.assertEqual(request.call_count, 2)
