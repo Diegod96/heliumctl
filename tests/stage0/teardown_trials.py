@@ -59,10 +59,10 @@ def refused(env, client, old):
     return reply
 
 
-def finish_hold(env, client, old, floor):
+def finish_hold(env, client, old, floor, stopped=None):
     """Require refusals until the hold ends, then a fresh approval in the toolbar."""
 
-    def cooling():
+    def cooling(final=False):
         refused(env, client, old)
         reply = client.call(
             "start", secrets.token_hex(32), error="profile_cooling_down"
@@ -72,12 +72,20 @@ def finish_hold(env, client, old, floor):
             and 0 < reply["delay"] == math.ceil(reply["until"] - reply["at"]),
             f"invalid cooldown: {reply}",
         )
+        if final and stopped is not None:
+            confirmed = client.call("status", stopped).get("detachedAt")
+            require(
+                confirmed is not None
+                and floor - 6000 <= confirmed
+                and reply["until"] >= confirmed + 6000,
+                "no full hold after confirmed detach",
+            )
         return reply["delay"] / 1000
 
     delay = cooling()
-    for _ in range(2):  # A detach confirmed after a refusal moves the deadline.
+    for attempt in range(2):  # A detach confirmed after a refusal moves the deadline.
         time.sleep(max(0, delay - 0.25))
-        delay = cooling()
+        delay = cooling(final=attempt == 1)
     last = time.monotonic()
     require(delay <= 0.5, "hold still far from its end")
     time.sleep(delay + 0.1)
@@ -151,7 +159,7 @@ def detach(env, client):
     tabs = client.call("baseline")["tabs"]
     client.events.clear()
     # This refusal shows the idle session is live and reads the worker clock. The
-    # probe reports no time for its own detach, so this bounds the hold from Stop only.
+    # final check also requires a full hold from the worker’s confirmation.
     before = client.call("snapshot", idle, error="unowned")["at"]
     client.call("stop", active)
     old = {
@@ -159,7 +167,7 @@ def detach(env, client):
         idle: "profile_reset",
         pending: "profile_reset",
     }
-    fresh, _ = finish_hold(env, client, old, before + 6000)
+    fresh, _ = finish_hold(env, client, old, before + 6000, stopped=active)
     client.call("snapshot", fresh, error="unowned", tab=tab)
     client.call("stop", fresh)
     require(client.call("baseline")["tabs"] == tabs, "unexpected tab change")

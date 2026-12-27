@@ -28,6 +28,7 @@ type Session = {
   ref?: string;
   node?: number;
   generation: number;
+  detachedAt?: number;
   events: string[];
   creationFloor?: number;
   dialog?: string;
@@ -134,7 +135,10 @@ function revoke(s: Session, reason: string) {
           () => {}, // A failed attach leaves nothing to detach.
         )
         .then(
-          () => cleared(tabId),
+          () => {
+            s.detachedAt = performance.now();
+            cleared(tabId);
+          },
           () => {
             if (clearing.has(tabId)) reset("profile_stopped");
           },
@@ -590,6 +594,8 @@ async function handle(m: Request0): Promise<any> {
       before !== changes ||
       others.length ||
       tab?.id !== guardId ||
+      !tab.active ||
+      tab.incognito ||
       tab.windowId !== guardWindow ||
       tab.url !== config.guards[alias] ||
       tab.pendingUrl ||
@@ -644,7 +650,7 @@ async function handle(m: Request0): Promise<any> {
   const s = sessions.get(m.proof);
   if (!s) fail("unknown_session");
   expire(s);
-  if (m.op === "status") return { state: s.state, delay: retry() };
+  if (m.op === "status") return { state: s.state, delay: retry(), detachedAt: s.detachedAt };
   if (m.op === "wait") {
     if (m.requestId !== s.id) fail("unknown_request");
     for (let i = 0; s.state === "pending" && i < 150; i++) {

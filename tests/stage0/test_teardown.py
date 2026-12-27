@@ -325,13 +325,25 @@ class TeardownTests(unittest.TestCase):
                     "expected profile_reset, got None",
                     dict(patches=[[RESET, RESET.replace("reset(", "void (", 1)]]),
                 ),
+                "short after confirmation": (
+                    "no full hold after confirmed detach",
+                    dict(
+                        fault="slow detach",
+                        patches=[
+                            [
+                                "s.detachedAt = performance.now();",
+                                "s.detachedAt = performance.now() + 1;",
+                            ]
+                        ],
+                    ),
+                ),
                 "warning": ("warning still present", dict(fault="warning stays")),
                 "Stop event": (
                     "unexpected activity",
                     dict(fault="detach event"),
                 ),
                 "not detached": (
-                    "expected None, got profile_cooling_down",
+                    "no full hold after confirmed detach",
                     dict(fault="detach fails"),
                 ),
             },

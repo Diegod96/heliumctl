@@ -331,6 +331,7 @@ def main():
             "concurrent",
             "reset",
             "lingering",
+            "teardown",
             "unexpected",
             "stop",
         ],
@@ -356,6 +357,10 @@ def main():
                 preflight(env)
             elif suite == "unexpected":
                 trials.unexpected(env, env.clients[args.profile], args.case)
+            elif suite == "teardown":
+                from teardown_trials import run
+
+                run(env)
             elif suite == "stop":
                 import stop_trials
 
