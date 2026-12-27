@@ -142,8 +142,8 @@ class ConcurrentTests(unittest.TestCase):
 
     def trial(self, bystander=lambda op: {"delay": 0}):
         site, sleep = self.site, time.sleep
-        config = {"origin": site.origin, "guards": {}, "host": "unused"}
-        config["guards"]["A"] = f"{site.origin}/{site.new('A')}/guard"
+        guards = {"A": f"{site.origin}/{site.new('A')}/guard"}
+        config = {"origin": site.origin, "guards": guards, "host": "unused"}
         script = json.dumps([self.worker, config])
         ours, theirs = socket.socketpair()
         self.addCleanup(ours.close)
@@ -151,15 +151,19 @@ class ConcurrentTests(unittest.TestCase):
             node = sp.Popen(
                 ["node", "-e", BROWSER, script], stdin=theirs, stdout=theirs
             )
-        self.addCleanup(node.wait)
-        self.addCleanup(node.kill)
-        client = Client(ours, node.pid, "test", site.origin)
-        self.record(client)
-        clients = {"A": client, "B": Mock(call=bystander)}
-        env = Mock(site=site, root=self.root, clients=clients)
-        with patch.object(trials, "ui", self.ui), patch.object(trials, "time") as clock:
-            clock.sleep = lambda seconds: sleep(max(seconds / 100, 0.001))
-            trials.concurrent(env, client)
+        try:
+            client = Client(ours, node.pid, "test", site.origin)
+            self.record(client)
+            clients = {"A": client, "B": Mock(call=bystander)}
+            env = Mock(site=site, root=self.root, clients=clients)
+            with patch.object(trials, "ui", self.ui), patch.object(
+                trials, "time"
+            ) as clock:
+                clock.sleep = lambda seconds: sleep(max(seconds / 100, 0.001))
+                trials.concurrent(env, client)
+        finally:
+            node.kill()
+            node.wait()
 
     @patch("builtins.print", Mock())  # No live trial ran.
     def test_two_proof_files_overlap_without_cross_effects(self):
@@ -176,14 +180,32 @@ class ConcurrentTests(unittest.TestCase):
         for old, new, reason in (
             (owned, owned + " && s.tab", "expected unowned, got None"),
             (owned, owned + " && !s.tab", "expected unowned, got None"),
-            (owned, owned + " && m.ref !== s.ref", "expected unowned, got None"),
-            ("error: err.message", "error: err.message, text: 1", "carried data"),
+            (
+                owned,
+                owned + ' && (m.op !== "click" || m.ref !== s.ref)',
+                "expected unowned, got None",
+            ),
+            ("delay: retry(at)", "delay: retry(at), text: 1", "carried data"),
             (
                 "{ tabId: s.tab }, method",
                 "{ tabId: /^Input/.test(method) ? 5 - s.tab : s.tab }, method",
                 "wrong click target",
             ),
-            ("m.ref !== s.ref", "false", "expected stale_ref, got None"),
+            (
+                "m.ref !== s.ref",
+                "m.tab && m.ref !== s.ref",
+                "expected stale_ref, got None",
+            ),
+            (
+                "m.ref !== s.ref",
+                "!m.tab && m.ref !== s.ref",
+                "expected stale_ref, got None",
+            ),
+            (
+                'chrome.tabs.remove(id).catch(() => reset("profile_stopped"))',
+                'revoke(s, "tab_closed")',
+                "bystander changed",
+            ),
             ("{ tabId: s.tab }, method", "{ tabId: 2 }, method", "cross-read"),
             (
                 "sessions.get(m.proof)",

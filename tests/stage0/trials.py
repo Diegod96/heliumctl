@@ -168,6 +168,18 @@ def concurrent(env, client):
             sent = [send(n, "snapshot") for n in (0, 1)]
             return [read(ticket, n, page) for n, ticket in enumerate(sent)]
 
+        def undisturbed(owned):
+            now = baseline(env)
+            seen, known = now[client.alias]["tabs"], before[client.alias]["tabs"]
+            added = {t["id"]: t["active"] for t in seen if t not in known}
+            now[client.alias]["tabs"] = [t for t in seen if t in known]
+            require(
+                added == dict.fromkeys(owned, False)
+                and now == before
+                and ui(env, client, "focus") == focus,
+                "bystander changed",
+            )
+
         runs = [env.site.new(client.alias) for _ in files]
         before, counts = baseline(env), env.site.snapshot()
         focus = ui(env, client, "focus")
@@ -190,6 +202,8 @@ def concurrent(env, client):
         for held in (refs, refs[::-1]):
             args = [{"tab": tabs[1 - n], "ref": held[n]} for n in (0, 1)]
             both_refused("click", args, "unowned")
+        args = [{"tab": tabs[n], "ref": refs[1 - n]} for n in (0, 1)]
+        both_refused("click", args, "stale_ref")
         both_refused("click", [{"ref": refs[n]} for n in (1, 0)], "stale_ref")
 
         # Identical links would hide swapped input if both were pressed at once.
@@ -202,29 +216,21 @@ def concurrent(env, client):
             time.sleep(0.01)
         require([hits[run, "receipt"] for run in runs] == [1, 0], "wrong click target")
         clicks.append(send(1, "click", ref=refs[1]))
-        for clicked in [client.result(ticket) for ticket in clicks]:
+        for ticket in clicks:
+            clicked = client.result(ticket)
             require(clicked["exit"] == 0 and clicked["navigated"], "missing navigation")
         read_both("receipt")
-        now = baseline(env)
-        seen = now[client.alias]["tabs"]
-        own = [t for t in seen if t["id"] in tabs]
-        now[client.alias]["tabs"] = [t for t in seen if t not in own]
-        require(
-            len(own) == 2 and not any(t["active"] for t in own) and now == before,
-            "bystander changed",
-        )
+        undisturbed(tabs)
 
         closing, peer = send(0, "close"), send(1, "snapshot")
         require(client.result(closing)["closed"] == tabs[0], "wrong close")
         read(peer, 1, "receipt")
+        undisturbed(tabs[1:])
         refused(send(0, "close", tab=tabs[1]), "tab_closed")
         require(client.result(send(1, "close"))["closed"] == tabs[1], "wrong close")
         both_refused("snapshot", ({}, {}), "tab_closed")
 
-        require(
-            baseline(env) == before and ui(env, client, "focus") == focus,
-            "bystander changed",
-        )
+        undisturbed([])
         require(
             env.site.snapshot() - counts
             == {(run, page): 1 for run in runs for page in ("start", "receipt")},
