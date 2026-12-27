@@ -98,6 +98,7 @@ class Profile(run.Client):
             self.tabs.append(len(self.tabs) + 1)
             s.update(tab=self.tabs[-1], run=args["run"], page=args["page"])
             self.load(s["run"], s["page"])
+            self.inbox.append({"event": "tab_created", "tabId": s["tab"]})
             if self.fault != "no attach":
                 self.attach(1 if self.fault == "wrong attach" else s["tab"])
             if self.fault == "idle ended early" and self.alias == "A":

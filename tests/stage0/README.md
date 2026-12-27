@@ -13,7 +13,8 @@ Run only on a Mac with stock Helium in /Applications. The driver starts its own 
 - `python3 run.py smoke` exercises denial and approval through the toolbar, opens a background page, checks a navigating click and stale reference, validates the receipt screenshot, and closes the test tab.
 - `python3 run.py matrix` alternates profiles for eight visible, eight covered and four minimized trials. A separate process covers the test window during covered trials. The driver checks its position and stacking order, then removes the cover. A window moved to the Stage Manager strip may still report normal. The driver stops if it cannot confirm minimization.
 - `python3 run.py minimized` runs only the four minimized trials. The driver never changes Stage Manager settings.
-- `python3 run.py concurrent` attempts cross-session operations on two tabs.
+- `python3 run.py concurrent` runs five trials per profile. Two clients with separate proof files attempt cross-session operations, then exercise their own tabs with overlapping clicks.
+- `python3 run.py stop` checks session-only Stop in each profile, then runs ten native Stop trials per profile. It checks the dispatch and attachment events after revocation and reloads the revoked test tab through Helium's toolbar. Test tabs left unowned after Stop remain in the private browser until the driver verifies its inventory and shuts it down.
 - `python3 run.py reset` checks outstanding sessions after the last attached tab closes.
 - `python3 run.py lingering` repeats that check ten times per profile. It presses the lingering native Stop control around one and four seconds after the last detach and verifies the warning disappears before a fresh approval.
 

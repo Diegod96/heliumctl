@@ -314,6 +314,7 @@ def main():
             "concurrent",
             "reset",
             "lingering",
+            "stop",
         ],
     )
     suite = parser.parse_args().suite
@@ -328,6 +329,14 @@ def main():
             env.launch()
             if suite == "preflight":
                 preflight(env)
+            elif suite == "stop":
+                import stop_trials
+
+                for client in env.clients.values():
+                    stop_trials.session_stop(env, client)
+                for _ in range(10):
+                    for client in env.clients.values():
+                        stop_trials.active_stop(env, client)
             elif suite == "lingering":
                 for stop_at in [1, 4] * 5:
                     for client in env.clients.values():

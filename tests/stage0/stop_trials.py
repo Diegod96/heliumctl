@@ -46,7 +46,10 @@ def lease(env, client, proof, page="start"):
     before = len(client.events)
     tab = client.call("open", proof, run=run, page=page)["tabId"]
     events = observed(client)[before:]
-    require(events == [("attach", tab, None)], f"unconfirmed attach: {events}")
+    require(
+        events == [("tab_created", tab, None), ("attach", tab, None)],
+        f"unconfirmed attach: {events}",
+    )
     seen = client.call("snapshot", proof)
     require(run in seen["text"], "wrong page")
     return proof, run, tab, seen["ref"]

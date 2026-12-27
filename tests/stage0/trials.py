@@ -249,7 +249,10 @@ def concurrent(env, client):
         for ticket in clicks:
             clicked = client.result(ticket)
             require(
-                any(e.get("tabId") == tabs[1] for e in client.events),
+                any(
+                    e["event"] == "dispatch" and e["tabId"] == tabs[1]
+                    for e in client.events
+                ),
                 "clicks did not overlap",
             )
             require(clicked["exit"] == 0 and clicked["navigated"], "missing navigation")
