@@ -18,3 +18,16 @@ class CleanupTests(unittest.TestCase):
                 env.cleanup()
         kill.assert_not_called()
         remove.assert_not_called()
+
+    @patch("run.os.kill")
+    @patch("run.shutil.rmtree")
+    def test_unconfirmed_launch_or_replaced_root_prevents_cleanup(self, remove, kill):
+        env = Environment.__new__(Environment)
+        env.launch_attempted, env.pid, env.root = True, None, Mock()
+        with self.assertRaisesRegex(RuntimeError, "unconfirmed launch"):
+            env.cleanup()
+        env.pid = 42
+        with self.assertRaisesRegex(RuntimeError, "unexpected test root"):
+            env.cleanup()
+        kill.assert_not_called()
+        remove.assert_not_called()

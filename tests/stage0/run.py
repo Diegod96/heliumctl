@@ -86,6 +86,8 @@ class Environment:
     def __init__(self, site):
         self.site = site
         self.root = Path(tempfile.mkdtemp(prefix="hctl-", dir="/private/tmp"))
+        self.original = self.root.lstat()
+        self.launch_attempted = False
         self.data = self.root / "User Data"
         self.ext = self.root / "extension"
         self.lock = self.data / "SingletonLock"
@@ -94,8 +96,20 @@ class Environment:
         self.listener = socket.socket(socket.AF_UNIX)
         self.guards = {a: f"{site.origin}/{site.new(a)}/guard" for a in PROFILES}
 
+    def verify_root(self):
+        current = self.root.lstat()
+        require(
+            self.root.parent == Path("/private/tmp")
+            and self.root.name.startswith("hctl-")
+            and os.path.samestat(current, self.original)
+            and current.st_uid == os.getuid()
+            and current.st_mode & 0o777 == 0o700
+            and not self.root.is_symlink(),
+            "unexpected test root",
+        )
+
     def prepare(self):
-        require(self.root.stat().st_mode & 0o777 == 0o700, "insecure data root")
+        self.verify_root()
         self.listener.bind(str(self.root / "driver.sock"))
         self.listener.listen(2)
         self.listener.settimeout(18)
@@ -160,6 +174,7 @@ class Environment:
             )
 
     def verify(self):
+        self.verify_root()
         require(
             self.pid
             and self.pid > 1
@@ -175,6 +190,8 @@ class Environment:
 
     def launch(self):
         for alias, profile in PROFILES.items():
+            self.verify_root()
+            self.launch_attempted = True
             sp.run(
                 [
                     "/usr/bin/open",
@@ -225,6 +242,10 @@ class Environment:
             )
 
     def cleanup(self):
+        require(
+            self.pid or not self.launch_attempted,
+            f"unconfirmed launch, preserving {self.root}",
+        )
         if self.pid:
             self.verify()
             # Query both profiles together and keep their hosts connected through shutdown.
@@ -252,13 +273,7 @@ class Environment:
             or (self.pid and os.readlink(self.lock).endswith(f"-{self.pid}")),
             "unknown owner, preserving test root",
         )
-        require(
-            self.root.parent == Path("/private/tmp")
-            and self.root.name.startswith("hctl-")
-            and not self.root.is_symlink()
-            and self.root.stat().st_uid == os.getuid(),
-            "wrong owner",
-        )
+        self.verify_root()
         shutil.rmtree(self.root)
         print("Removed private test root")
 
