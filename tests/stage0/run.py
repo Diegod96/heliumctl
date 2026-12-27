@@ -7,6 +7,7 @@ import json
 import os
 import secrets
 import shutil
+import signal
 import socket
 import struct
 import subprocess as sp
@@ -160,7 +161,9 @@ class Environment:
 
     def verify(self):
         require(
-            self.pid and os.readlink(self.lock).endswith(f"-{self.pid}"),
+            self.pid
+            and self.pid > 1
+            and os.readlink(self.lock).endswith(f"-{self.pid}"),
             "wrong data root",
         )
         cmd = sp.check_output(["ps", "-p", str(self.pid), "-o", "command="], text=True)
@@ -224,32 +227,26 @@ class Environment:
     def cleanup(self):
         if self.pid:
             self.verify()
+            # Query both profiles together and keep their hosts connected through shutdown.
+            checks = [(c, c.send("inventory")) for c in self.clients.values()]
             require(
                 set(self.clients) == set(PROFILES)
-                and all(c.call("inventory")["safe"] for c in self.clients.values()),
+                and all(c.result(ticket)["safe"] is True for c, ticket in checks),
                 f"unknown test inventory, preserving instance and {self.root}",
             )
-        for c in self.clients.values():
-            c.sock.close()
-        self.listener.close()
-        if self.pid:
             self.verify()
-            sp.run(
-                [
-                    "swift",
-                    "-e",
-                    f"import AppKit; _ = NSRunningApplication(processIdentifier:{self.pid})?.terminate()",
-                ],
-                check=True,
-            )
+            os.kill(self.pid, signal.SIGTERM)
             for _ in range(100):
-                if sp.run(
-                    ["ps", "-p", str(self.pid)], check=False, stdout=sp.DEVNULL
-                ).returncode:
+                try:
+                    os.kill(self.pid, 0)
+                except ProcessLookupError:
                     break
                 time.sleep(0.1)
             else:
                 raise RuntimeError("test browser still running, preserving test root")
+        for c in self.clients.values():
+            c.sock.close()
+        self.listener.close()
         require(
             not self.lock.is_symlink()
             or (self.pid and os.readlink(self.lock).endswith(f"-{self.pid}")),
