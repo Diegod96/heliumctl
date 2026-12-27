@@ -66,7 +66,7 @@ class Client:
         self.sock.sendall(struct.pack("=I", len(payload)) + payload)
         return request
 
-    def result(self, request, error=None):
+    def receive_reply(self, request):
         while request not in self.responses:
             msg = receive(self.sock)
             if "event" in msg:
@@ -74,7 +74,10 @@ class Client:
                 continue
             require(msg["request"] not in self.responses, "duplicate response")
             self.responses[msg["request"]] = msg
-        msg = self.responses.pop(request)
+        return self.responses.pop(request)
+
+    def result(self, request, error=None):
+        msg = self.receive_reply(request)
         require(msg.get("error") == error, f"expected {error}, got {msg.get('error')}")
         return msg if error else msg["result"]
 
@@ -314,10 +317,18 @@ def main():
             "concurrent",
             "reset",
             "lingering",
+            "unexpected",
             "stop",
         ],
     )
-    suite = parser.parse_args().suite
+    parser.add_argument("--case", choices=trials.UNEXPECTED)
+    parser.add_argument("--profile", choices=PROFILES)
+    args = parser.parse_args()
+    suite = args.suite
+    if suite == "unexpected" and not (args.case and args.profile):
+        parser.error("unexpected requires --case and --profile")
+    if suite != "unexpected" and (args.case or args.profile):
+        parser.error("--case and --profile are for unexpected only")
     if suite != "preflight":
         sp.run([trials.RUNNER, "check"], check=True)
     os.umask(0o077)
@@ -329,6 +340,8 @@ def main():
             env.launch()
             if suite == "preflight":
                 preflight(env)
+            elif suite == "unexpected":
+                trials.unexpected(env, env.clients[args.profile], args.case)
             elif suite == "stop":
                 import stop_trials
 

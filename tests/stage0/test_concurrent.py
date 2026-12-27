@@ -215,8 +215,8 @@ class ConcurrentTests(unittest.TestCase):
                 "expected stale_ref, got None",
             ),
             (
-                'chrome.tabs.remove(id).catch(() => reset("profile_stopped"))',
-                'revoke(s, "tab_closed")',
+                "chrome.tabs.remove(id)",
+                '(revoke(s, "tab_closed"), Promise.resolve())',
                 "bystander changed",
             ),
             ("{ tabId: s.tab }, method", "{ tabId: 2 }, method", "cross-read"),

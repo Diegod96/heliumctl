@@ -17,6 +17,7 @@ Run only on a Mac with stock Helium in /Applications. The driver starts its own 
 - `python3 run.py stop` checks session-only Stop in each profile, then runs ten native Stop trials per profile. It checks the dispatch and attachment events after revocation and reloads the revoked test tab through Helium's toolbar. Test tabs left unowned after Stop remain in the private browser until the driver verifies its inventory and shuts it down.
 - `python3 run.py reset` holds an approval popup open across the last detach, then presses the stale Allow button. It checks that the waiting and idle proofs remain revoked, ten times per profile.
 - `python3 run.py lingering` repeats that check ten times per profile. It presses the lingering native Stop control around one and four seconds after the last detach and verifies the warning disappears before a fresh approval.
+- `python3 run.py unexpected --profile A --case popup` runs a single isolated UI trial. Repeat with each profile and each case (`blank`, `popup`, `alert`, `confirm`, `prompt`, `beforeunload`). The temporary child page closes itself after five seconds. The worker never operates on that page or answers a dialog. Each case ends with the usual verified teardown of the disposable instance.
 
 The interactive checks require an unlocked desktop with Accessibility available to the Swift runner. The runner only presses controls after matching the isolated process, foreground marker and expected approval details. No grant is sent through the native host.
 

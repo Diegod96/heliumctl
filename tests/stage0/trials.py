@@ -346,3 +346,96 @@ def last_detach(env, client, stop_at=None, *, late_allow=False):
     fresh = request(env, client)
     client.call("stop", fresh)
     print(client.alias, "pending wait reset and fresh approval")
+
+
+UNEXPECTED = ("blank", "popup", "alert", "confirm", "prompt", "beforeunload")
+
+
+def unexpected(env, client, page):
+    require(page in UNEXPECTED, "unknown test page")
+    proof = request(env, client)
+    run = env.site.new(client.alias)
+    counts, before = env.site.snapshot(), baseline(env)
+    tab = client.call("open", proof, run=run, page=page)["tabId"]
+    snap = client.call("snapshot", proof)
+    require(run in snap["text"] and snap.get("ref"), "unexpected target")
+    client.events.clear()
+    response = client.receive_reply(client.send("click", proof, ref=snap["ref"]))
+    if page == "beforeunload":
+        require(
+            response.get("result", {}).get("exit") == 0, "failed to arm beforeunload"
+        )
+        response = client.receive_reply(client.send("close", proof))
+    after = baseline(env)
+    events = list(client.events)
+    names = [e["event"] for e in events]
+    print(client.alias, page, names, response.get("error", "acknowledged"))
+    print(
+        "focus changes",
+        {k: after[k]["focusChanges"] - v["focusChanges"] for k, v in before.items()},
+    )
+    if page in ("blank", "popup"):
+        # Wait for the temporary fixture to finish itself. Do not operate on the child.
+        for _ in range(80):
+            if client.call("inventory")["safe"]:
+                break
+            time.sleep(0.1)
+        require(client.call("inventory")["safe"], "child did not finish")
+    require(
+        all(before[k] == after[k] for k in before if k != client.alias),
+        "other profile changed",
+    )
+    require(
+        [(e["tabId"], e["type"]) for e in events if e["event"] == "dispatch"]
+        == [(tab, "mousePressed"), (tab, "mouseReleased")],
+        "wrong input sequence",
+    )
+    require(
+        not any(e["event"] == "attach" for e in client.events), "unexpected attachment"
+    )
+    effects = {(run, page): 1}
+    result = response.get("result", {})
+    if page in ("blank", "popup"):
+        effects[run, "child"] = 1
+        require(
+            names.count("tab_created")
+            == names.count("new_tab_opened")
+            == names.count("window_open_requested")
+            == 1
+            and "new_tab_opened" in result.get("events", [])
+            and result.get("exit") == 0,
+            "missing new tab evidence",
+        )
+        child = next(e["tabId"] for e in events if e["event"] == "tab_created")
+        reported = next(e for e in events if e["event"] == "new_tab_opened")
+        require(
+            reported["tabId"] == tab and reported["newTabId"] == child,
+            "misattributed popup",
+        )
+        require(
+            child != tab and any(t["id"] == child for t in after[client.alias]["tabs"]),
+            "missing child",
+        )
+    else:
+        require(
+            [e["type"] for e in events if e["event"] == "dialog_open"] == [page],
+            "unexpected dialog",
+        )
+        require("dialog_closed" not in names, "dialog resolved before observation")
+        if page == "beforeunload":
+            require(response.get("error") == "dialog_open", "close was not held")
+        else:
+            require(
+                (
+                    response.get("error") == "outcome_unknown"
+                    and "dialog_open" in response.get("events", [])
+                )
+                or (
+                    result.get("event") == "dialog_open"
+                    and result.get("effect") == "confirmed"
+                ),
+                "missing dialog context",
+            )
+        client.call("snapshot", proof, error="dialog_open")
+    require(env.site.snapshot() - counts == effects, "wrong fixture effects")
+    print(client.alias, page, "unexpected UI trial passed")

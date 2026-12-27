@@ -93,8 +93,10 @@ class Handler(BaseHTTPRequestHandler):
             "redirect": f'<a href="{site.other}/{run}/hop">Redirect</a>',
             "cross": f'<a href="{site.other}/{run}/back">Cross</a>',
             "back": f'<a href="{site.origin}/{run}/receipt">Return</a>',
-            "blank": '<a target="_blank" href="receipt">New tab</a>',
-            "popup": """<button onclick="window.open('receipt','_blank','popup')">Popup</button>""",
+            # The child is a short-lived notification. The worker never owns it.
+            "child": "<p>Closing in five seconds.</p><script>setTimeout(()=>window.close(),5000)</script>",
+            "blank": '<a target="_blank" href="child">New tab</a>',
+            "popup": """<button onclick="window.open('child','_blank','popup')">Popup</button>""",
             "beforeunload": """<button onclick="onbeforeunload=()=>true">Arm</button>""",
             "spa": """<button onclick="history.pushState({},'', 'route');this.textContent='Receipt'">Go</button>""",
             "script": """<button onclick="location.href='receipt'">Go</button>""",
