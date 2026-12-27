@@ -58,11 +58,12 @@ const chrome = {
   },
   tabs: {
     onActivated: on(), onMoved: on(), onDetached: on(), onAttached: on(),
-    onReplaced: on(), onCreated: on(), onUpdated: on(), onRemoved: on("removed"),
+    onReplaced: on(), onCreated: on("created"), onUpdated: on(), onRemoved: on("removed"),
     get, query: async () => structuredClone(tabs),
     async create({ url, active, windowId }) {
       const tab = { id: ++last, active, windowId };
       tabs.push(tab);
+      on.created({ ...tab });
       await load(tab, url);
       return { ...tab };
     },

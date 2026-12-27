@@ -79,7 +79,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(303, location=f"/{run}/receipt")
         if page == "hop":
             return self.send(302, location=f"{site.origin}/{run}/receipt")
-        if page == "empty":
+        if page == "empty" or re.fullmatch(r"effect-[0-9]{1,2}", page):
             return self.send(204)
         pages = {
             "guard": "Foreground",
@@ -98,7 +98,10 @@ class Handler(BaseHTTPRequestHandler):
             "beforeunload": """<button onclick="onbeforeunload=()=>true">Arm</button>""",
             "spa": """<button onclick="history.pushState({},'', 'route');this.textContent='Receipt'">Go</button>""",
             "script": """<button onclick="location.href='receipt'">Go</button>""",
-            "controls": "".join(f"<button>Control {n}</button>" for n in range(100)),
+            "controls": "".join(
+                f"""<button onclick="if(event.isTrusted) fetch('effect-{n}')">Control {n}</button>"""
+                for n in range(100)
+            ),
         }
         if page in ("alert", "confirm", "prompt"):
             pages[page] = f"""<button onclick="{page}('Fixture')">Show</button>"""

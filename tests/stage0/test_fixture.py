@@ -27,6 +27,15 @@ class FixtureTests(unittest.TestCase):
             {(self.a, "submit"): 2, (self.a, "receipt"): 2, (self.b, "start"): 1},
         )
 
+    def test_control_effects_are_counted_independently(self):
+        _, html = self.fetch(self.a, "controls")
+        self.assertIn("event.isTrusted", html)
+        self.assertIn("fetch('effect-0')", html)
+        for n in [0, 0, 1]:
+            self.assertEqual(self.fetch(self.a, f"effect-{n}")[0], 204)
+        self.assertEqual(self.site.snapshot()[self.a, "effect-0"], 2)
+        self.assertEqual(self.site.snapshot()[self.a, "effect-1"], 1)
+
     def test_navigation(self):
         self.assertEqual(self.fetch(self.a, "empty"), (204, ""))
         self.assertIn(self.site.other, self.fetch(self.a, "redirect")[1])
