@@ -33,16 +33,32 @@ type Session = {
 };
 const sessions = new Map<string, Session>();
 const attached = new Set<number>();
+const attaching = new Map<number, Promise<void>>();
 const removed = new Set<number>();
 const created = new Map<number, string>();
 let focusChanges = 0;
+let changes = 0;
+function disturbed() {
+  changes++;
+  for (const s of leases.values()) invalidate(s);
+}
 chrome.tabs.onActivated.addListener(() => {
   focusChanges++;
+  disturbed();
+});
+chrome.tabs.onMoved.addListener(disturbed);
+chrome.tabs.onDetached.addListener(disturbed);
+chrome.windows.onCreated.addListener(() => {
+  changes++;
+});
+chrome.windows.onRemoved.addListener(() => {
+  changes++;
 });
 chrome.windows.onFocusChanged.addListener(() => {
   focusChanges++;
 });
 chrome.tabs.onRemoved.addListener((id) => {
+  changes++;
   if (created.has(id)) removed.add(id);
 });
 const leases = new Map<number, Session>();
@@ -52,7 +68,9 @@ let alias = "";
 let guardId: number | undefined;
 let guardWindow: number | undefined;
 let until = performance.now() + 6000;
-let clearing = 0;
+// Detaches not yet confirmed. One that never is blocks new grants until restart.
+const clearing = new Set<number>();
+let classifying = 0;
 let reference = 0;
 let port: chrome.runtime.Port;
 function fail(reason: string): never {
@@ -83,28 +101,35 @@ function revoke(s: Session, reason: string) {
   invalidate(s);
   if (s.tab !== undefined && leases.get(s.tab) === s) {
     const tabId = s.tab;
+    const pending = attaching.get(tabId);
     leases.delete(tabId);
-    if (!attached.delete(tabId)) {
-      refresh();
-      return;
+    if (attached.delete(tabId) || pending) {
+      clearing.add(tabId);
+      void Promise.resolve(pending)
+        .then(
+          () => chrome.debugger.detach({ tabId }),
+          () => {}, // A failed attach leaves nothing to detach.
+        )
+        .then(
+          () => cleared(tabId),
+          () => {
+            if (clearing.has(tabId)) reset("profile_stopped");
+          },
+        );
+      if (!attached.size && !resetting) reset("profile_reset");
     }
-    clearing++;
-    void chrome.debugger
-      .detach({ tabId })
-      .catch(() => {})
-      .finally(() => {
-        clearing--;
-        if (!attached.size) until = performance.now() + 6000;
-      });
-    if (!attached.size && !resetting) reset("profile_reset");
   }
   refresh();
 }
+function cleared(tabId: number) {
+  if (clearing.delete(tabId) && !attached.size)
+    until = performance.now() + 6000;
+}
 let resetting = false;
-function reset(reason: string) {
+function reset(reason: string, except?: Session) {
   resetting = true;
   until = performance.now() + 6000;
-  for (const s of sessions.values()) revoke(s, reason);
+  for (const s of sessions.values()) if (s !== except) revoke(s, reason);
   resetting = false;
 }
 function expire(s: Session) {
@@ -122,16 +147,37 @@ function owner(tabId: number | undefined) {
 chrome.debugger.onDetach.addListener(({ tabId }, reason) => {
   const s = owner(tabId);
   tell({ event: "detach", reason, tabId, at: performance.now() });
-  if (reason !== "target_closed" || !s || !s.events.includes("closing")) {
-    reset("profile_stopped");
-  } else if (s && tabId !== undefined) {
-    leases.delete(tabId);
+  if (tabId !== undefined) {
     attached.delete(tabId);
-    mainFrames.delete(tabId);
-    revoke(s, "tab_closed");
-    if (!attached.size) reset("profile_reset");
+    cleared(tabId);
   }
+  if (reason !== "target_closed" || !s || !s.events.includes("closing"))
+    reset("profile_stopped");
+  else void classify(tabId!, s);
 });
+// Hold all dispatch until the closing tab is known to be gone.
+async function classify(tabId: number, s: Session) {
+  classifying++;
+  if (!attached.size) reset("profile_reset", s);
+  let gone = false;
+  try {
+    for (let n = 0; n < 50 && !gone; n++) {
+      gone =
+        removed.has(tabId) &&
+        !(await chrome.tabs.query({})).some((t) => t.id === tabId);
+      if (!gone) await sleep(20);
+    }
+  } catch {
+    /* unconfirmed */
+  }
+  if (gone) revoke(s, "tab_closed");
+  else reset("profile_stopped");
+  classifying--;
+}
+async function settled(s: Session, gen?: number) {
+  while (classifying) await sleep(20);
+  authorized(s, gen);
+}
 chrome.debugger.onEvent.addListener(({ tabId }, method, args: any) => {
   const s = owner(tabId);
   if (!s) return;
@@ -148,10 +194,12 @@ chrome.debugger.onEvent.addListener(({ tabId }, method, args: any) => {
     s.events = s.events.filter((e) => e !== "dialog_open");
 });
 const mainFrames = new Map<number, string>();
-chrome.tabs.onCreated.addListener((tab) =>
-  owner(tab.openerTabId)?.events.push("new_tab_opened"),
-);
+chrome.tabs.onCreated.addListener((tab) => {
+  changes++;
+  owner(tab.openerTabId)?.events.push("new_tab_opened");
+});
 chrome.tabs.onUpdated.addListener((id, info) => {
+  if (info.url) changes++;
   const s = owner(id);
   if (s && (info.status === "loading" || info.url)) invalidate(s);
 });
@@ -184,7 +232,7 @@ chrome.runtime.onMessage.addListener((m, sender, respond) => {
     s?.state === "pending" &&
     m.decision === "Allow" &&
     !retry() &&
-    !clearing
+    !clearing.size
   ) {
     s.state = "active";
     s.expires = Date.now() + 1800000;
@@ -195,14 +243,18 @@ chrome.runtime.onMessage.addListener((m, sender, respond) => {
   else if (s && m.decision === "Stop") revoke(s, "session_stopped");
   respond(true);
 });
-async function check(s: Session, gen = s.generation) {
-  authorized(s, gen);
+async function check(
+  s: Session,
+  gen = s.generation,
+): Promise<chrome.tabs.Tab> {
+  await settled(s, gen);
   if (s.tab === undefined) fail("unowned");
   if (s.windowId === undefined || !s.run) fail("unowned");
   const w = await chrome.windows.get(s.windowId);
   authorized(s, gen);
   const tab = await chrome.tabs.get(s.tab);
   authorized(s, gen);
+  if (classifying) return check(s, gen);
   if (
     tab.active ||
     tab.windowId !== s.windowId ||
@@ -221,6 +273,7 @@ async function command(
   method: string,
   params: object = {},
 ): Promise<any> {
+  if (classifying) await settled(s);
   authorized(s);
   if (s.tab === undefined) fail("unowned");
   const result = await chrome.debugger.sendCommand(
@@ -231,7 +284,11 @@ async function command(
   authorized(s);
   return result;
 }
-async function openTestTab(s: Session, m: Request0) {
+async function openTestTab(
+  s: Session,
+  m: Request0,
+): Promise<{ tabId: number }> {
+  await settled(s);
   if (
     s.tab !== undefined ||
     !new RegExp("^" + alias + "[a-f0-9]{16}$").test(m.run) ||
@@ -251,6 +308,7 @@ async function openTestTab(s: Session, m: Request0) {
     fail("wrong_window");
   if (w.type !== "normal" || w.incognito) fail("wrong_window");
   authorized(s);
+  if (classifying) return openTestTab(s, m);
   const tab = await chrome.tabs.create({
     active: false,
     windowId: w.id,
@@ -269,12 +327,10 @@ async function openTestTab(s: Session, m: Request0) {
       await sleep(40);
     }
     if ((await check(s)).active) fail("focus_changed");
-    await chrome.debugger.attach({ tabId }, "1.3");
-    if (leases.get(tabId) !== s) {
-      await chrome.debugger.detach({ tabId }).catch(() => {});
-      until = performance.now() + 6000;
-      fail("profile_reset");
-    }
+    const attach = chrome.debugger.attach({ tabId }, "1.3");
+    attaching.set(tabId, attach);
+    await attach.finally(() => attaching.delete(tabId));
+    authorized(s); // If revoked, revoke() has queued the detach.
     attached.add(tabId);
     await check(s);
     await command(s, "Page.enable");
@@ -324,19 +380,13 @@ async function action(s: Session, m: Request0) {
   if (m.op === "close") {
     const id = s.tab!;
     s.events.push("closing");
-    await chrome.tabs.remove(id);
-    for (let n = 0; n < 50 && leases.has(id); n++) {
+    await chrome.tabs.remove(id).catch(() => reset("profile_stopped"));
+    for (let n = 0; (n < 50 || classifying) && leases.has(id); n++) {
       if (s.events.includes("dialog_open")) fail("dialog_open");
       await sleep(20);
     }
-    const remaining = await chrome.tabs.query({});
-    if (
-      leases.has(id) ||
-      s.state !== "tab_closed" ||
-      !removed.has(id) ||
-      remaining.some((t) => t.id === id)
-    )
-      fail("outcome_unknown");
+    if (leases.has(id)) reset("profile_stopped");
+    if (s.state !== "tab_closed") fail("outcome_unknown");
     return { closed: id };
   }
   if (m.op !== "click") fail("unsupported");
@@ -352,15 +402,16 @@ async function action(s: Session, m: Request0) {
   let sent = false;
   try {
     for (const type of ["mousePressed", "mouseReleased"]) {
-      await check(s, gen);
-      authorized(s, gen);
-      const hit = await command(s, "DOM.getNodeForLocation", { x, y });
-      if (
-        hit.backendNodeId !== s.node ||
-        hit.frameId !== mainFrames.get(s.tab!)
-      )
-        fail("blocked_target");
-      authorized(s, gen);
+      do {
+        await check(s, gen);
+        const hit = await command(s, "DOM.getNodeForLocation", { x, y });
+        authorized(s, gen);
+        if (
+          hit.backendNodeId !== s.node ||
+          hit.frameId !== mainFrames.get(s.tab!)
+        )
+          fail("blocked_target");
+      } while (classifying);
       sent = true;
       const ack = command(s, "Input.dispatchMouseEvent", {
         type,
@@ -389,10 +440,12 @@ async function action(s: Session, m: Request0) {
 }
 async function handle(m: Request0) {
   if (m.op === "inventory") {
+    const before = changes;
     const tabs = await chrome.tabs.query({});
     const windows = await chrome.windows.getAll();
     return {
       safe:
+        before === changes &&
         windows.length === 1 &&
         tabs.some(
           (t) =>
@@ -424,7 +477,7 @@ async function handle(m: Request0) {
   }
   if (!/^[0-9a-f]{64}$/.test(m.proof)) fail("missing_proof");
   if (m.op === "start") {
-    if (retry() || clearing) fail("profile_cooling_down");
+    if (retry() || clearing.size) fail("profile_cooling_down");
     if (sessions.has(m.proof)) fail("duplicate");
     const id = crypto.randomUUID(),
       code = id.slice(0, 8);
@@ -501,7 +554,13 @@ async function initialize() {
   port.onMessage.addListener((m: Request0) => {
     handle(m).then(
       (result) => tell({ request: m.id, result }),
-      (err) => tell({ request: m.id, error: err.message, delay: retry() }),
+      (err) =>
+        tell({
+          request: m.id,
+          error: err.message,
+          delay: retry(),
+          at: performance.now(),
+        }),
     );
   });
   tell({ alias, install, extension: chrome.runtime.id, origin: config.origin });

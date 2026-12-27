@@ -8,7 +8,8 @@ const crypto = require("node:crypto");
 async function fixture() {
   const origin = "http://127.0.0.1:8080";
   const config = { host: "unused", origin, guards: { A: origin + "/A/guard" } };
-  const listeners = {};
+  const listeners = {},
+    messages = [];
   const on = (key) => ({
     addListener(fn) {
       listeners[key] = fn;
@@ -18,12 +19,19 @@ async function fixture() {
   const chrome = {
     action: { setBadgeText() {} },
     storage: { local: { get: async () => ({}), set: async () => {} } },
-    windows: { onFocusChanged: on("focus"), getAll: async () => [] },
+    windows: {
+      onFocusChanged: on("focus"),
+      onCreated: on("windowCreated"),
+      onRemoved: on("windowRemoved"),
+      getAll: async () => [],
+    },
     tabs: {
       query: async () => [
         { id: 1, active: true, windowId: 5, url: config.guards.A },
       ],
       onActivated: on("activated"),
+      onMoved: on("moved"),
+      onDetached: on("detached"),
       onRemoved: on("removed"),
       onCreated: on("created"),
       onUpdated: on("updated"),
@@ -40,7 +48,7 @@ async function fixture() {
       connectNative: () => ({
         onDisconnect: on("disconnect"),
         onMessage: on("command"),
-        postMessage() {},
+        postMessage: (m) => messages.push(m),
       }),
     },
   };
@@ -60,7 +68,8 @@ async function fixture() {
   function decide(id, decision, sender = { id: "test", url }) {
     listeners.popup({ id, decision }, sender, () => {});
   }
-  return { chrome, call, decide, listeners, tick: (ms) => (now += ms) };
+  const tick = (ms) => (now += ms);
+  return { chrome, call, decide, listeners, messages, tick };
 }
 test("only the extension popup can resolve a pending request", async () => {
   const { call, tick, decide } = await fixture();
@@ -109,26 +118,51 @@ test("session stop and broker loss have different scopes", async () => {
   assert.equal((await call("status", 2)).state, "connection_reset");
 });
 
-async function attachedFixture() {
+async function attachedFixture(clients = 1) {
   const f = await fixture();
   const { chrome, call, tick, decide } = f;
   tick(6000);
-  const grant = await call("start");
-  decide(grant.id, "Allow");
   const window = { id: 5, type: "normal" };
-  let tab;
+  const tabs = new Map();
   chrome.windows.getLastFocused = chrome.windows.get = async () => window;
-  chrome.tabs.create = async ({ url }) =>
-    (tab = { id: 9, active: false, status: "complete", windowId: 5, url });
+  chrome.tabs.create = async ({ url }) => {
+    const id = 9 + tabs.size;
+    tabs.set(id, { id, active: false, status: "complete", windowId: 5, url });
+    return tabs.get(id);
+  };
   chrome.tabs.get = async (id) =>
-    id === 1 ? (await chrome.tabs.query())[0] : { ...tab };
+    id === 1 ? (await chrome.tabs.query())[0] : { ...tabs.get(id) };
   chrome.debugger.attach = async () => {};
   chrome.debugger.sendCommand = async () => ({
     frameTree: { frame: { id: "top" } },
   });
-  await call("open", 1, { run: "A0123456789abcdef", page: "start" });
-  return { ...f, tab, window };
+  for (let n = 1; n <= clients; n++) decide((await call("start", n)).id, "Allow");
+  for (let n = 1; n <= clients; n++) await call("open", n, page);
+  return { ...f, tab: tabs.get(9), window };
 }
+const page = { run: "A0123456789abcdef", page: "start" };
+// Answer the commands behind a snapshot and click. Returns the delivered input.
+function clickable(chrome, hitTest = () => {}) {
+  const sent = [];
+  chrome.debugger.sendCommand = async ({ tabId }, method, { type }) => {
+    if (method === "Input.dispatchMouseEvent") sent.push([tabId, type]);
+    if (method === "DOM.getNodeForLocation") await hitTest(tabId);
+    return {
+      nodes: [
+        { role: { value: "button" }, name: { value: "Go" }, backendDOMNodeId: 3 },
+      ],
+      model: { content: [0, 0, 2, 0, 2, 2, 0, 2] },
+      backendNodeId: 3,
+      frameId: "top",
+    };
+  };
+  return sent;
+}
+function deferred() {
+  let resolve;
+  return { promise: new Promise((r) => (resolve = r)), resolve };
+}
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 test("rejects navigation during the window lookup before a snapshot or close", async () => {
   for (const op of ["snapshot", "close"]) {
     const { chrome, call, listeners, tab, window } = await attachedFixture();
@@ -187,5 +221,153 @@ test("reject cleanup when an unrelated tab or copied guard URL is present", asyn
   for (const url of [guard.url, "https://example.org/"]) {
     chrome.tabs.query = async () => [guard, { ...guard, id: 2, url }];
     assert.equal((await call("inventory")).safe, false);
+  }
+});
+test("tab activation, move or detach stops a click in validation and a queued one", async () => {
+  for (const event of ["activated", "moved", "detached"])
+    for (const phase of ["window", "tab", "hit"]) {
+      const { chrome, call, listeners } = await attachedFixture();
+      let armed = false;
+      const disturb = (at) => {
+        if (!armed || at !== phase) return;
+        armed = false;
+        listeners[event](9, {});
+      };
+      const sent = clickable(chrome, () => disturb("hit"));
+      for (const [api, at] of [
+        [chrome.windows, "window"],
+        [chrome.tabs, "tab"],
+      ]) {
+        const get = api.get;
+        api.get = async (id) => {
+          const value = await get(id);
+          disturb(at);
+          return value;
+        };
+      }
+      const { ref } = await call("snapshot");
+      armed = true;
+      const clicks = [call("click", 1, { ref }), call("click", 1, { ref })];
+      for (const { reason } of await Promise.allSettled(clicks))
+        assert.match(String(reason), /stale_ref/, event + " " + phase);
+      assert.equal(sent.length, 0);
+    }
+});
+test("a closing tab holds other clients until its removal and absence are confirmed", async () => {
+  const { chrome, call, listeners } = await attachedFixture(2);
+  const hit = deferred(),
+    testing = deferred();
+  let hold = true;
+  const sent = clickable(chrome, () => {
+    testing.resolve();
+    return hold && hit.promise;
+  });
+  const { ref } = await call("snapshot", 2);
+  const [guard] = await chrome.tabs.query();
+  let open = [guard, { ...guard, id: 9 }];
+  chrome.tabs.query = async () => open;
+  const click = call("click", 2, { ref });
+  await testing.promise;
+  chrome.tabs.remove = async () => listeners.detach({ tabId: 9 }, "target_closed");
+  const close = call("close");
+  await pause(10);
+  hold = false;
+  hit.resolve();
+  await pause(50);
+  assert.equal(sent.length, 0);
+  listeners.removed(9);
+  await pause(50);
+  assert.equal(sent.length, 0);
+  open = [guard];
+  assert.equal((await close).closed, 9);
+  assert.equal((await click).exit, 0);
+  assert.deepEqual(sent, [
+    [10, "mousePressed"],
+    [10, "mouseReleased"],
+  ]);
+});
+test("an unconfirmed close stops every client", async () => {
+  for (const remove of [
+    ({ detach }) => detach({ tabId: 9 }, "target_closed"),
+    ({ removed }) => removed(9),
+    () => Promise.reject(new Error("remove failed")),
+  ]) {
+    const { chrome, call, listeners } = await attachedFixture(2);
+    const sent = clickable(chrome);
+    const { ref } = await call("snapshot", 2);
+    chrome.tabs.remove = async () => remove(listeners);
+    await assert.rejects(call("close"), /outcome_unknown/);
+    await assert.rejects(call("click", 2, { ref }), /profile_stopped/);
+    assert.equal(sent.length, 0);
+  }
+});
+test("closing the last tab resets others at once and holds from the detach", async () => {
+  const { chrome, call, decide, listeners, messages, tick } =
+    await attachedFixture();
+  decide((await call("start", 2)).id, "Allow");
+  chrome.tabs.remove = async () => {
+    listeners.detach({ tabId: 9 }, "target_closed");
+    assert.equal((await call("status", 2)).state, "profile_reset");
+    tick(10);
+    listeners.removed(9);
+  };
+  assert.equal((await call("close")).closed, 9);
+  listeners.command({ op: "start", id: "r", proof: "3".padStart(64, "0") });
+  await pause(0);
+  const { at } = messages.find((m) => m.event === "detach");
+  const failed = messages.at(-1);
+  assert.equal(failed.error, "profile_cooling_down");
+  assert.equal(failed.at, at + 10);
+  assert.equal(failed.at + failed.delay, at + 6000);
+});
+test("an attach that lands after a reset is detached before a new hold", async () => {
+  const { chrome, call, decide, listeners, tick } = await attachedFixture();
+  decide((await call("start", 2)).id, "Allow");
+  const attach = deferred(),
+    detach = deferred(),
+    started = deferred();
+  const detached = [];
+  chrome.debugger.attach = () => (started.resolve(), attach.promise);
+  chrome.debugger.detach = ({ tabId }) => (detached.push(tabId), detach.promise);
+  const open = assert.rejects(call("open", 2, page), /profile_stopped/);
+  await started.promise;
+  listeners.detach({ tabId: 9 }, "canceled_by_user");
+  tick(6000);
+  await assert.rejects(call("start", 3), /profile_cooling_down/);
+  attach.resolve();
+  await pause(0);
+  assert.deepEqual(detached, [10]);
+  tick(6000);
+  await assert.rejects(call("start", 3), /profile_cooling_down/);
+  detach.resolve();
+  await open;
+  await pause(0);
+  tick(5999);
+  await assert.rejects(call("start", 3), /profile_cooling_down/);
+  tick(1);
+  assert.equal((await call("start", 3)).exit, 3);
+});
+test("a rejected detach stops the profile until the browser confirms it", async () => {
+  const { chrome, call, listeners, tick } = await attachedFixture(2);
+  chrome.debugger.detach = async ({ tabId }) => {
+    if (tabId === 9) throw new Error("not attached");
+  };
+  await call("stop");
+  await pause(0);
+  assert.equal((await call("status", 2)).state, "profile_stopped");
+  tick(60000);
+  await assert.rejects(call("start", 3), /profile_cooling_down/);
+  listeners.detach({ tabId: 9 }, "canceled_by_user");
+  tick(6000);
+  assert.equal((await call("start", 3)).exit, 3);
+});
+test("reject cleanup when tabs or windows change during the inventory", async () => {
+  for (const event of ["created", "removed", "updated", "windowCreated"]) {
+    const { chrome, call, listeners } = await attachedFixture();
+    chrome.windows.getAll = async () => {
+      listeners[event]({ id: 2 }, { url: "https://example.org/" });
+      return [{ id: 5 }];
+    };
+    assert.equal((await call("inventory")).safe, false, event);
   }
 });
